@@ -5,6 +5,17 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      bump:
+        description: "Auto-bump version before releasing (or keep current)"
+        type: choice
+        required: true
+        default: "patch"
+        options:
+          - patch
+          - minor
+          - major
+          - current
 
 permissions:
   contents: write
@@ -15,6 +26,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -23,6 +36,34 @@ jobs:
 
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Resolve Release Version & Tag
+        id: ver
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $bump = "${{ inputs.bump }}"
+            if ($bump -ne "current") {
+              node release.mjs $bump --no-push
+              $ver = (Get-Content package.json | ConvertFrom-Json).version
+              $tag = "v$ver"
+              git config user.name "github-actions[bot]"
+              git config user.email "github-actions[bot]@users.noreply.github.com"
+              git add package.json src-tauri/Cargo.toml src-tauri/tauri.conf.json installer/package.json installer/src-tauri/Cargo.toml installer/src-tauri/tauri.conf.json
+              git commit -m "chore: release $tag [skip ci]"
+              git tag $tag
+              git push origin HEAD:main $tag
+            } else {
+              $ver = (Get-Content package.json | ConvertFrom-Json).version
+              $tag = "v$ver"
+            }
+          } else {
+            $tag = "${{ github.ref_name }}"
+            $ver = $tag.TrimStart("v", "V")
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Output "Building release $tag (version $ver)"
 
       - name: Run Rust tests
         working-directory: src-tauri
@@ -56,6 +97,8 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: "ObsidianRBX ${{ steps.ver.outputs.version }} - Release"
           generate_release_notes: true
           files: |
             release-artifacts/ObsidianRBX-Setup.exe
