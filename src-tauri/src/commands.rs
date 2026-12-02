@@ -34,6 +34,7 @@ impl AppState {
     pub fn initialize() -> anyhow::Result<Self> {
         let vault = VaultManager::new()?;
         let settings = vault.settings();
+        let logs_dir = vault.logs_dir().to_path_buf();
         let roblox = RobloxClient::new()?;
         let mut protection = ProtectionManager::new();
         protection.set_multi_roblox(settings.multi_roblox);
@@ -44,7 +45,7 @@ impl AppState {
             roblox,
             protection: Mutex::new(protection),
             local_api: Mutex::new(LocalApiHandle::new()),
-            watchdog: Mutex::new(WatchdogManager::new()),
+            watchdog: Mutex::new(WatchdogManager::with_log_dir(&logs_dir)),
         })
     }
 }
@@ -1353,13 +1354,16 @@ pub async fn skip_update_version(
 #[tauri::command]
 pub async fn download_and_install_update(
     app: AppHandle,
+    state: State<'_, Arc<AppState>>,
     download_url: String,
     asset_name: Option<String>,
     asset_kind: String,
     expected_sha256: Option<String>,
 ) -> Result<String, String> {
+    let updates_dir = state.vault.lock().await.updates_dir().to_path_buf();
     updater::download_and_apply_github_update(
         &app,
+        &updates_dir,
         &download_url,
         asset_name.as_deref(),
         &asset_kind,

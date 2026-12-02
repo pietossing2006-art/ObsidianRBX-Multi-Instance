@@ -39,6 +39,15 @@ fn main() {
     let out_payload = out_dir.join("obsidian-rbx.exe.gz");
     fs::write(&out_payload, &compressed).expect("Failed to write compressed payload to OUT_DIR");
 
+    // Copy official app icons into OUT_DIR so the installer deploys real resources/
+    let icons_dir = manifest_dir.join("..").join("..").join("src-tauri").join("icons");
+    let ico_src = icons_dir.join("icon.ico");
+    let png_src = icons_dir.join("icon.png");
+    println!("cargo:rerun-if-changed={}", ico_src.display());
+    println!("cargo:rerun-if-changed={}", png_src.display());
+    fs::copy(&ico_src, out_dir.join("icon.ico")).expect("Failed to copy icon.ico to OUT_DIR");
+    fs::copy(&png_src, out_dir.join("logo.png")).expect("Failed to copy icon.png to OUT_DIR");
+
     println!("cargo:rustc-env=OBSIDIAN_PAYLOAD_SHA256={sha256_hex}");
     println!("cargo:rustc-env=OBSIDIAN_PAYLOAD_RAW_SIZE={raw_size}");
     println!("cargo:rustc-env=OBSIDIAN_PAYLOAD_GZ_SIZE={gz_size}");

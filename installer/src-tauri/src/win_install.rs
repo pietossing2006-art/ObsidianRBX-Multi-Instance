@@ -2,21 +2,48 @@ use anyhow::{anyhow, bail, Context, Result};
 use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::fs;
-use std::io::Read;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
 
 pub const APP_NAME: &str = "ObsidianRBX";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const PUBLISHER: &str = "ObsidianRBX";
+pub const REPO_URL: &str = "https://github.com/pietossing2006-art/ObsidianRBX-Multi-Instance";
 pub const PAYLOAD_SHA256: &str = env!("OBSIDIAN_PAYLOAD_SHA256");
 pub const PAYLOAD_RAW_SIZE: &str = env!("OBSIDIAN_PAYLOAD_RAW_SIZE");
 pub const PAYLOAD_GZ_SIZE: &str = env!("OBSIDIAN_PAYLOAD_GZ_SIZE");
 pub const EMBEDDED_PAYLOAD_GZ: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/obsidian-rbx.exe.gz"));
+pub const EMBEDDED_ICON_ICO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/icon.ico"));
+pub const EMBEDDED_LOGO_PNG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/logo.png"));
+
+fn utc_now_iso() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let days = secs.div_euclid(86_400);
+    let sod = secs.rem_euclid(86_400);
+    let hour = sod / 3_600;
+    let minute = (sod % 3_600) / 60;
+    let second = sod % 60;
+    // Howard Hinnant civil-from-days algorithm
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -133,17 +160,31 @@ pub fn execute_install(app: &AppHandle, opts: InstallOptions) -> Result<InstallS
     emit_progress(
         app,
         8,
-        "Preparing target workspace",
+        "Creating program directories",
         &format!("Target: {}", install_dir.display()),
-        &format!("[INIT] Creating directory {}", install_dir.display()),
+        &format!("[INIT] Creating full program tree under {}", install_dir.display()),
     );
+    let subdirs = [
+        "backups",
+        "cache",
+        "config",
+        "logs",
+        "resources",
+        "squads",
+        "updates",
+        "vault",
+    ];
     fs::create_dir_all(&install_dir)
         .with_context(|| format!("Failed to create install folder `{}`", install_dir.display()))?;
-    std::thread::sleep(Duration::from_millis(160));
+    for sub in &subdirs {
+        fs::create_dir_all(install_dir.join(sub))
+            .with_context(|| format!("Failed to create subfolder `{sub}`"))?;
+    }
+    std::thread::sleep(Duration::from_millis(140));
 
     emit_progress(
         app,
-        24,
+        22,
         "Decompressing embedded payload",
         "Unpacking gzip-compressed native Rust runtime...",
         &format!(
@@ -159,7 +200,7 @@ pub fn execute_install(app: &AppHandle, opts: InstallOptions) -> Result<InstallS
 
     emit_progress(
         app,
-        44,
+        38,
         "Verifying SHA-256 integrity",
         &format!("Checking digest {}...", &PAYLOAD_SHA256[..16]),
         &format!("[CRYPTO] Verifying SHA-256 == {}", PAYLOAD_SHA256),
@@ -168,16 +209,17 @@ pub fn execute_install(app: &AppHandle, opts: InstallOptions) -> Result<InstallS
     if actual_sha != PAYLOAD_SHA256 {
         bail!("Payload SHA-256 verification failed! Expected {PAYLOAD_SHA256}, got {actual_sha}");
     }
-    std::thread::sleep(Duration::from_millis(180));
+    std::thread::sleep(Duration::from_millis(140));
 
     let target_exe = install_dir.join("ObsidianRBX.exe");
     emit_progress(
         app,
-        62,
-        "Installing ObsidianRBX.exe",
-        &format!("Writing {:.2} MB native executable", exe_bytes.len() as f64 / 1_048_576.0),
-        &format!("[WRITE] Deploying {}", target_exe.display()),
+        52,
+        "Installing ObsidianRBX.exe & uninstaller",
+        &format!("Stopping running instances & writing {:.2} MB native executable", exe_bytes.len() as f64 / 1_048_576.0),
+        &format!("[WRITE] Stopping any running ObsidianRBX.exe and deploying {}", target_exe.display()),
     );
+    close_running_obsidian();
     let tmp_exe = install_dir.join("ObsidianRBX.exe.tmp");
     fs::write(&tmp_exe, &exe_bytes).context("Failed to write temporary executable")?;
     if let Err(e) = fs::rename(&tmp_exe, &target_exe) {
@@ -185,14 +227,131 @@ pub fn execute_install(app: &AppHandle, opts: InstallOptions) -> Result<InstallS
         bail!("Cannot overwrite ObsidianRBX.exe (close running ObsidianRBX first): {e}");
     }
 
-    // Deploy self as dedicated Uninstaller inside install directory
-    let uninstaller_exe = install_dir.join("Uninstall ObsidianRBX.exe");
+    // Deploy self as dedicated `uninstall.exe` (and remove legacy `Uninstall ObsidianRBX.exe`)
+    let uninstaller_exe = install_dir.join("uninstall.exe");
+    let legacy_uninstaller = install_dir.join("Uninstall ObsidianRBX.exe");
+    if legacy_uninstaller.exists() {
+        let _ = fs::remove_file(&legacy_uninstaller);
+    }
     if let Ok(current_exe) = std::env::current_exe() {
         if current_exe != uninstaller_exe {
             let _ = fs::copy(&current_exe, &uninstaller_exe);
         }
     }
-    std::thread::sleep(Duration::from_millis(160));
+
+    // Deploy resources, default configuration templates, and installation manifest
+    emit_progress(
+        app,
+        66,
+        "Deploying resources, presets & manifest",
+        "Writing resources/, config/, squads/, and app-manifest.json...",
+        "[DEPLOY] Writing resources/icon.ico, resources/logo.png, config templates & app-manifest.json",
+    );
+    let installed_at = utc_now_iso();
+    let icon_path = install_dir.join("resources").join("icon.ico");
+    let logo_path = install_dir.join("resources").join("logo.png");
+    let readme_path = install_dir.join("resources").join("README.txt");
+    fs::write(&icon_path, EMBEDDED_ICON_ICO).context("Failed to write resources/icon.ico")?;
+    fs::write(&logo_path, EMBEDDED_LOGO_PNG).context("Failed to write resources/logo.png")?;
+    let readme_text = format!(
+        "ObsidianRBX v{APP_VERSION}\r\n\
+         Modern Native Roblox Multi-Instance & Account Manager\r\n\
+         Repository: {REPO_URL}\r\n\r\n\
+         Program Directories:\r\n\
+           vault\\      - Encrypted account vault (DPAPI or Argon2id + XChaCha20-Poly1305)\r\n\
+           config\\     - Application settings, FastFlags templates & local API reference\r\n\
+           squads\\     - Saved Launch Squads, favorite games & recent games\r\n\
+           backups\\    - Automatic rotating vault backups\r\n\
+           logs\\       - Runtime, installer & Auto-Rejoin Watchdog logs\r\n\
+           updates\\    - Verified GitHub installer downloads & update history\r\n\
+           cache\\      - Local runtime cache\r\n\
+           resources\\  - Icons & documentation\r\n\r\n\
+         Default Global Hotkey:\r\n\
+           Ctrl+Shift+T - Auto-tile all active Roblox windows into a clean grid\r\n"
+    );
+    let _ = fs::write(&readme_path, readme_text);
+
+    // Curated FastFlags presets & Local API reference under config/
+    let ff_presets = serde_json::json!({
+        "presets": [
+            { "name": "Balanced 120 FPS", "maxFps": 120, "flags": { "DFIntTaskSchedulerTargetFps": 120 } },
+            { "name": "Competitive 240 FPS", "maxFps": 240, "flags": { "DFIntTaskSchedulerTargetFps": 240, "FFlagDebugDisableTelemetryV2Event": true } },
+            { "name": "Multi-Instance Low CPU (30 FPS)", "maxFps": 30, "flags": { "DFIntTaskSchedulerTargetFps": 30, "FFlagDebugGraphicsDisableDirect3D11": false } },
+            { "name": "Unlimited FPS", "maxFps": 9999, "flags": { "DFIntTaskSchedulerTargetFps": 9999 } }
+        ]
+    });
+    let _ = fs::write(
+        install_dir.join("config").join("fastflags-presets.json"),
+        serde_json::to_string_pretty(&ff_presets).unwrap_or_default(),
+    );
+
+    let local_api_doc = serde_json::json!({
+        "bind": "127.0.0.1",
+        "defaultPort": 7963,
+        "authHeader": "X-Obsidian-Token",
+        "endpoints": [
+            "GET /api/v1/health",
+            "GET /api/v1/accounts",
+            "POST /api/v1/launch",
+            "GET /api/v1/instances"
+        ]
+    });
+    let _ = fs::write(
+        install_dir.join("config").join("local-api.json"),
+        serde_json::to_string_pretty(&local_api_doc).unwrap_or_default(),
+    );
+
+    // Seed empty JSON files only on fresh install (never overwrite user data on upgrade!)
+    for rel in [
+        "squads/squads.json",
+        "squads/favorites.json",
+        "squads/recents.json",
+        "updates/update-history.json",
+    ] {
+        let p = install_dir.join(rel);
+        if !p.exists() {
+            let _ = fs::write(&p, "[]\n");
+        }
+    }
+
+    // Write official app-manifest.json and install.lock
+    let manifest = serde_json::json!({
+        "appName": APP_NAME,
+        "version": APP_VERSION,
+        "publisher": PUBLISHER,
+        "repository": REPO_URL,
+        "installMode": "installed",
+        "installDir": install_dir.to_string_lossy(),
+        "executable": "ObsidianRBX.exe",
+        "uninstaller": "uninstall.exe",
+        "executableSha256": PAYLOAD_SHA256,
+        "installedAt": installed_at,
+        "directories": subdirs,
+    });
+    fs::write(
+        install_dir.join("app-manifest.json"),
+        serde_json::to_string_pretty(&manifest).unwrap_or_default(),
+    )
+    .context("Failed to write app-manifest.json")?;
+    let _ = fs::write(
+        install_dir.join("install.lock"),
+        format!("mode=installed\nversion={APP_VERSION}\ninstalled_at={installed_at}\n"),
+    );
+
+    // Append installation record to logs/install.log
+    if let Ok(mut logf) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(install_dir.join("logs").join("install.log"))
+    {
+        let _ = writeln!(
+            logf,
+            "[{installed_at}] Installed {APP_NAME} v{APP_VERSION} (sha256={}) to {}",
+            &PAYLOAD_SHA256[..16],
+            install_dir.display()
+        );
+    }
+    std::thread::sleep(Duration::from_millis(140));
 
     // Create native Windows COM `.lnk` shortcuts
     let mut shortcuts_created = Vec::new();
@@ -200,7 +359,7 @@ pub fn execute_install(app: &AppHandle, opts: InstallOptions) -> Result<InstallS
         app,
         78,
         "Creating Windows Shell shortcuts",
-        "Binding native IShellLinkW icons and metadata...",
+        "Creating Desktop & Start Menu program folder shortcuts...",
         "[SHELL] Writing Windows shortcuts via COM IShellLinkW",
     );
 
@@ -209,7 +368,9 @@ pub fn execute_install(app: &AppHandle, opts: InstallOptions) -> Result<InstallS
             let lnk = desktop.join("ObsidianRBX.lnk");
             create_windows_shortcut(
                 &target_exe,
+                None,
                 &install_dir,
+                &icon_path,
                 &lnk,
                 "ObsidianRBX — Modern Roblox Account & Multi-Instance Manager",
             )?;
@@ -224,47 +385,66 @@ pub fn execute_install(app: &AppHandle, opts: InstallOptions) -> Result<InstallS
                 .join("Windows")
                 .join("Start Menu")
                 .join("Programs");
-            let _ = fs::create_dir_all(&programs);
-            let lnk = programs.join("ObsidianRBX.lnk");
+            // Remove legacy flat shortcut if upgrading from v1.0/v1.1
+            let legacy_flat = programs.join("ObsidianRBX.lnk");
+            if legacy_flat.exists() {
+                let _ = fs::remove_file(&legacy_flat);
+            }
+            let menu_folder = programs.join("ObsidianRBX");
+            let _ = fs::create_dir_all(&menu_folder);
+            let app_lnk = menu_folder.join("ObsidianRBX.lnk");
             create_windows_shortcut(
                 &target_exe,
+                None,
                 &install_dir,
-                &lnk,
+                &icon_path,
+                &app_lnk,
                 "ObsidianRBX — Modern Roblox Account & Multi-Instance Manager",
             )?;
-            shortcuts_created.push(format!("Start Menu ({})", lnk.display()));
+            let uninst_lnk = menu_folder.join("Uninstall ObsidianRBX.lnk");
+            let _ = create_windows_shortcut(
+                &uninstaller_exe,
+                Some("--uninstall"),
+                &install_dir,
+                &icon_path,
+                &uninst_lnk,
+                "Uninstall ObsidianRBX",
+            );
+            shortcuts_created.push(format!("Start Menu ({})", menu_folder.display()));
         }
     }
-    std::thread::sleep(Duration::from_millis(150));
+    std::thread::sleep(Duration::from_millis(140));
 
-    // Registry Apps & Features + Optional Startup
+    // Registry Apps & Features + URL Protocol + Optional Startup
     let mut registered_in_windows = false;
     if opts.register_uninstall {
         emit_progress(
             app,
             90,
             "Registering with Windows Apps & Features",
-            "Writing HKCU Uninstall metadata...",
-            "[REG] Registering HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\ObsidianRBX",
+            "Writing Uninstall metadata & obsidianrbx:// URL protocol...",
+            "[REG] Registering HKCU Uninstall entry & obsidianrbx:// protocol",
         );
+        let total_kb = ((exe_bytes.len() + EMBEDDED_ICON_ICO.len() + EMBEDDED_LOGO_PNG.len()) / 1024) as u32;
         register_uninstall_entry(
             &install_dir,
-            &target_exe,
+            &icon_path,
             &uninstaller_exe,
-            (exe_bytes.len() / 1024) as u32,
+            total_kb,
         )?;
+        let _ = register_url_protocol(&target_exe, &icon_path);
         registered_in_windows = true;
     }
 
     set_windows_startup(&target_exe, opts.start_with_windows)?;
-    std::thread::sleep(Duration::from_millis(160));
+    std::thread::sleep(Duration::from_millis(140));
 
     emit_progress(
         app,
         100,
         "Installation complete",
-        "ObsidianRBX is verified and ready to launch!",
-        "[DONE] Installation succeeded with SHA-256 integrity confirmed.",
+        "ObsidianRBX full installation is verified and ready to launch!",
+        "[DONE] Full program installed with SHA-256 integrity confirmed.",
     );
 
     Ok(InstallSummary {
@@ -287,8 +467,8 @@ pub fn execute_uninstall(app: &AppHandle, wipe_vault: bool) -> Result<UninstallS
         app,
         20,
         "Removing Windows shortcuts",
-        "Cleaning Desktop and Start Menu links...",
-        "[UNINSTALL] Removing .lnk shortcuts",
+        "Cleaning Desktop and Start Menu program folder...",
+        "[UNINSTALL] Removing .lnk shortcuts and Start Menu folder",
     );
 
     if let Some(desktop) = directories::UserDirs::new().and_then(|u| u.desktop_dir().map(PathBuf::from)) {
@@ -298,13 +478,17 @@ pub fn execute_uninstall(app: &AppHandle, wipe_vault: bool) -> Result<UninstallS
         }
     }
     if let Some(appdata) = std::env::var_os("APPDATA") {
-        let lnk = PathBuf::from(appdata)
+        let programs = PathBuf::from(appdata)
             .join("Microsoft")
             .join("Windows")
             .join("Start Menu")
-            .join("Programs")
-            .join("ObsidianRBX.lnk");
-        if lnk.exists() && fs::remove_file(&lnk).is_ok() {
+            .join("Programs");
+        let menu_folder = programs.join("ObsidianRBX");
+        if menu_folder.exists() && fs::remove_dir_all(&menu_folder).is_ok() {
+            removed.push("Start Menu folder".to_string());
+        }
+        let legacy_lnk = programs.join("ObsidianRBX.lnk");
+        if legacy_lnk.exists() && fs::remove_file(&legacy_lnk).is_ok() {
             removed.push("Start Menu shortcut".to_string());
         }
     }
@@ -313,37 +497,59 @@ pub fn execute_uninstall(app: &AppHandle, wipe_vault: bool) -> Result<UninstallS
         app,
         50,
         "Cleaning Windows Registry entries",
-        "Removing Uninstall and Startup keys...",
-        "[REG] Deleting HKCU Uninstall and Run entries",
+        "Removing Uninstall, URL protocol & Startup keys...",
+        "[REG] Deleting HKCU Uninstall, obsidianrbx://, and Run entries",
     );
     let _ = unregister_uninstall_entry();
+    let _ = unregister_url_protocol();
     let _ = set_windows_startup(Path::new(""), false);
-    removed.push("Windows Apps & Features entry".to_string());
+    removed.push("Windows Apps & Features + URL protocol entries".to_string());
 
     emit_progress(
         app,
         75,
-        "Removing application binaries",
+        "Removing application files",
         &format!("Cleaning {}", target_dir.display()),
-        &format!("[DELETE] Removing ObsidianRBX.exe from {}", target_dir.display()),
+        &format!("[DELETE] Removing program binaries & resources from {}", target_dir.display()),
     );
+    close_running_obsidian();
     let app_exe = target_dir.join("ObsidianRBX.exe");
     if app_exe.exists() {
         fs::remove_file(&app_exe).context("Close ObsidianRBX before uninstalling")?;
         removed.push("ObsidianRBX.exe".to_string());
     }
-
-    if wipe_vault {
-        if let Some(proj) = directories::ProjectDirs::from("com", "ObsidianRBX", "ObsidianRBX") {
-            let data = proj.data_dir();
-            if data.exists() && fs::remove_dir_all(data).is_ok() {
-                removed.push(format!("Encrypted vault & settings ({})", data.display()));
-            }
+    for file_name in ["app-manifest.json", "install.lock"] {
+        let p = target_dir.join(file_name);
+        if p.exists() {
+            let _ = fs::remove_file(&p);
+        }
+    }
+    for dir_name in ["resources", "cache", "updates", "logs"] {
+        let d = target_dir.join(dir_name);
+        if d.exists() && fs::remove_dir_all(&d).is_ok() {
+            removed.push(format!("{dir_name}\\"));
         }
     }
 
-    // Schedule clean removal of install folder (handles running from Uninstall ObsidianRBX.exe)
-    schedule_dir_cleanup(&target_dir);
+    if wipe_vault {
+        for dir_name in ["vault", "config", "squads", "backups"] {
+            let d = target_dir.join(dir_name);
+            if d.exists() && fs::remove_dir_all(&d).is_ok() {
+                removed.push(format!("{dir_name}\\"));
+            }
+        }
+        if let Some(proj) = directories::ProjectDirs::from("com", "ObsidianRBX", "ObsidianRBX") {
+            let data = proj.data_dir();
+            if data.exists() && fs::remove_dir_all(data).is_ok() {
+                removed.push(format!("Legacy vault data ({})", data.display()));
+            }
+        }
+        // Full wipe: remove entire install folder after uninstall.exe exits
+        schedule_dir_cleanup(&target_dir, true);
+    } else {
+        // Preserve user vault/, config/, squads/, backups/; delete only uninstall.exe after exit
+        schedule_dir_cleanup(&target_dir, false);
+    }
 
     emit_progress(
         app,
@@ -352,7 +558,7 @@ pub fn execute_uninstall(app: &AppHandle, wipe_vault: bool) -> Result<UninstallS
         if wipe_vault {
             "ObsidianRBX and all local vault data were removed."
         } else {
-            "ObsidianRBX removed. Your encrypted vault was safely preserved."
+            "ObsidianRBX removed. Your vault/, config/, squads/, and backups/ folders were safely preserved."
         },
         "[DONE] Clean uninstall finished.",
     );
@@ -372,26 +578,52 @@ pub fn launch_installed_exe(exe_path: &str) -> Result<()> {
 }
 
 #[cfg(windows)]
-fn schedule_dir_cleanup(dir: &Path) {
+fn close_running_obsidian() {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    let _ = Command::new("taskkill.exe")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["/IM", "ObsidianRBX.exe", "/F"])
+        .output();
+    std::thread::sleep(Duration::from_millis(450));
+}
+
+#[cfg(not(windows))]
+fn close_running_obsidian() {}
+
+#[cfg(windows)]
+fn schedule_dir_cleanup(dir: &Path, remove_entire_dir: bool) {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x08000000;
     let dir_str = dir.to_string_lossy().to_string();
+    let script = if remove_entire_dir {
+        format!("ping 127.0.0.1 -n 3 > NUL & rmdir /S /Q \"{}\"", dir_str)
+    } else {
+        let u1 = dir.join("uninstall.exe").to_string_lossy().to_string();
+        let u2 = dir
+            .join("Uninstall ObsidianRBX.exe")
+            .to_string_lossy()
+            .to_string();
+        format!(
+            "ping 127.0.0.1 -n 3 > NUL & del /F /Q \"{}\" \"{}\" 2>NUL",
+            u1, u2
+        )
+    };
     let _ = Command::new("cmd.exe")
         .creation_flags(CREATE_NO_WINDOW)
-        .args([
-            "/C",
-            &format!("ping 127.0.0.1 -n 3 > NUL & rmdir /S /Q \"{}\"", dir_str),
-        ])
+        .args(["/C", &script])
         .spawn();
 }
 
 #[cfg(not(windows))]
-fn schedule_dir_cleanup(_dir: &Path) {}
+fn schedule_dir_cleanup(_dir: &Path, _remove_entire_dir: bool) {}
 
 #[cfg(windows)]
 fn create_windows_shortcut(
     target_exe: &Path,
+    arguments: Option<&str>,
     working_dir: &Path,
+    icon_path: &Path,
     shortcut_path: &Path,
     description: &str,
 ) -> Result<()> {
@@ -412,15 +644,21 @@ fn create_windows_shortcut(
 
             let target_w = wide(&target_exe.to_string_lossy());
             let dir_w = wide(&working_dir.to_string_lossy());
+            let icon_w = wide(&icon_path.to_string_lossy());
             let desc_w = wide(description);
 
             link.SetPath(PCWSTR(target_w.as_ptr()))
                 .map_err(|e| anyhow!("IShellLinkW::SetPath failed: {e}"))?;
+            if let Some(args) = arguments {
+                let args_w = wide(args);
+                link.SetArguments(PCWSTR(args_w.as_ptr()))
+                    .map_err(|e| anyhow!("IShellLinkW::SetArguments failed: {e}"))?;
+            }
             link.SetWorkingDirectory(PCWSTR(dir_w.as_ptr()))
                 .map_err(|e| anyhow!("IShellLinkW::SetWorkingDirectory failed: {e}"))?;
             link.SetDescription(PCWSTR(desc_w.as_ptr()))
                 .map_err(|e| anyhow!("IShellLinkW::SetDescription failed: {e}"))?;
-            link.SetIconLocation(PCWSTR(target_w.as_ptr()), 0)
+            link.SetIconLocation(PCWSTR(icon_w.as_ptr()), 0)
                 .map_err(|e| anyhow!("IShellLinkW::SetIconLocation failed: {e}"))?;
 
             let persist: IPersistFile = link
@@ -441,7 +679,14 @@ fn create_windows_shortcut(
 }
 
 #[cfg(not(windows))]
-fn create_windows_shortcut(_: &Path, _: &Path, _: &Path, _: &str) -> Result<()> {
+fn create_windows_shortcut(
+    _: &Path,
+    _: Option<&str>,
+    _: &Path,
+    _: &Path,
+    _: &Path,
+    _: &str,
+) -> Result<()> {
     Ok(())
 }
 
@@ -479,7 +724,7 @@ fn reg_set_dword(hkey: windows::Win32::System::Registry::HKEY, name: &str, value
 #[cfg(windows)]
 fn register_uninstall_entry(
     install_dir: &Path,
-    target_exe: &Path,
+    icon_path: &Path,
     uninstaller_exe: &Path,
     size_kb: u32,
 ) -> Result<()> {
@@ -508,8 +753,9 @@ fn register_uninstall_entry(
             reg_set_sz(hkey, "DisplayName", APP_NAME)?;
             reg_set_sz(hkey, "DisplayVersion", APP_VERSION)?;
             reg_set_sz(hkey, "Publisher", PUBLISHER)?;
+            reg_set_sz(hkey, "URLInfoAbout", REPO_URL)?;
             reg_set_sz(hkey, "InstallLocation", &install_dir.to_string_lossy())?;
-            reg_set_sz(hkey, "DisplayIcon", &format!("{},0", target_exe.display()))?;
+            reg_set_sz(hkey, "DisplayIcon", &icon_path.to_string_lossy())?;
             reg_set_sz(
                 hkey,
                 "UninstallString",
@@ -527,6 +773,99 @@ fn register_uninstall_entry(
 
 #[cfg(not(windows))]
 fn register_uninstall_entry(_: &Path, _: &Path, _: &Path, _: u32) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(windows)]
+fn register_url_protocol(target_exe: &Path, icon_path: &Path) -> Result<()> {
+    use windows::core::w;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_OPTION_NON_VOLATILE,
+    };
+
+    unsafe {
+        let mut root_key = HKEY::default();
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Classes\\obsidianrbx"),
+            0,
+            None,
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            None,
+            &mut root_key,
+            None,
+        )
+        .ok()
+        .map_err(|e| anyhow!("Failed to create obsidianrbx protocol key: {e}"))?;
+        let _ = reg_set_sz(root_key, "", "URL:ObsidianRBX Protocol");
+        let _ = reg_set_sz(root_key, "URL Protocol", "");
+        let _ = RegCloseKey(root_key);
+
+        let mut icon_key = HKEY::default();
+        if RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Classes\\obsidianrbx\\DefaultIcon"),
+            0,
+            None,
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            None,
+            &mut icon_key,
+            None,
+        )
+        .is_ok()
+        {
+            let _ = reg_set_sz(icon_key, "", &icon_path.to_string_lossy());
+            let _ = RegCloseKey(icon_key);
+        }
+
+        let mut cmd_key = HKEY::default();
+        if RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Classes\\obsidianrbx\\shell\\open\\command"),
+            0,
+            None,
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            None,
+            &mut cmd_key,
+            None,
+        )
+        .is_ok()
+        {
+            let _ = reg_set_sz(cmd_key, "", &format!("\"{}\" \"%1\"", target_exe.display()));
+            let _ = RegCloseKey(cmd_key);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn register_url_protocol(_: &Path, _: &Path) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(windows)]
+fn unregister_url_protocol() -> Result<()> {
+    use windows::core::w;
+    use windows::Win32::System::Registry::{RegDeleteKeyW, HKEY_CURRENT_USER};
+    unsafe {
+        for key in [
+            w!("Software\\Classes\\obsidianrbx\\shell\\open\\command"),
+            w!("Software\\Classes\\obsidianrbx\\shell\\open"),
+            w!("Software\\Classes\\obsidianrbx\\shell"),
+            w!("Software\\Classes\\obsidianrbx\\DefaultIcon"),
+            w!("Software\\Classes\\obsidianrbx"),
+        ] {
+            let _ = RegDeleteKeyW(HKEY_CURRENT_USER, key);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn unregister_url_protocol() -> Result<()> {
     Ok(())
 }
 

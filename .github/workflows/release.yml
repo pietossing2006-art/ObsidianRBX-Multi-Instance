@@ -100,15 +100,10 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path release-artifacts | Out-Null
-          Copy-Item "src-tauri/target/release/obsidian-rbx.exe" "release-artifacts/ObsidianRBX.exe"
           Copy-Item "installer/src-tauri/target/release/obsidian-rbx-setup.exe" "release-artifacts/ObsidianRBX-Setup.exe"
 
           $hSetup = (Get-FileHash "release-artifacts/ObsidianRBX-Setup.exe" -Algorithm SHA256).Hash.ToLower()
-          $hApp   = (Get-FileHash "release-artifacts/ObsidianRBX.exe" -Algorithm SHA256).Hash.ToLower()
-          @"
-          $hSetup  ObsidianRBX-Setup.exe
-          $hApp  ObsidianRBX.exe
-          "@ | Set-Content -Path "release-artifacts/SHA256SUMS.txt" -Encoding UTF8
+          "$hSetup  ObsidianRBX-Setup.exe" | Set-Content -Path "release-artifacts/SHA256SUMS.txt" -Encoding UTF8
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -118,5 +113,4 @@ jobs:
           generate_release_notes: true
           files: |
             release-artifacts/ObsidianRBX-Setup.exe
-            release-artifacts/ObsidianRBX.exe
             release-artifacts/SHA256SUMS.txt

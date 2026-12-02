@@ -4,8 +4,8 @@ use crate::models::{
 };
 use chrono::Utc;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -42,25 +42,42 @@ pub struct WatchedSession {
 pub struct WatchdogManager {
     sessions: HashMap<String, WatchedSession>,
     logs: VecDeque<WatchdogLogEntry>,
+    log_file: Option<PathBuf>,
 }
 
 impl WatchdogManager {
-    pub fn new() -> Self {
+    pub fn with_log_dir(logs_dir: &Path) -> Self {
+        let log_file = logs_dir.join("watchdog.log");
         Self {
             sessions: HashMap::new(),
             logs: VecDeque::with_capacity(MAX_LOG_ENTRIES),
+            log_file: Some(log_file),
         }
     }
 
     pub fn push_log(&mut self, level: &str, username: &str, message: impl Into<String>) {
+        let msg = message.into();
+        let now = Utc::now();
         if self.logs.len() >= MAX_LOG_ENTRIES {
             self.logs.pop_front();
         }
+        if let Some(ref path) = self.log_file {
+            if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+                let _ = writeln!(
+                    f,
+                    "[{}] [{}] [{}] {}",
+                    now.format("%Y-%m-%d %H:%M:%S UTC"),
+                    level.to_uppercase(),
+                    username,
+                    msg
+                );
+            }
+        }
         self.logs.push_back(WatchdogLogEntry {
-            timestamp: Utc::now().format("%H:%M:%S").to_string(),
+            timestamp: now.format("%H:%M:%S").to_string(),
             level: level.to_string(),
             username: username.to_string(),
-            message: message.into(),
+            message: msg,
         });
     }
 

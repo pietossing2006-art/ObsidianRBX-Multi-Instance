@@ -21,10 +21,30 @@ pub fn run() {
         .with_env_filter("obsidian_rbx=info")
         .init();
 
-    // Clean up any `.old` executable left over from a previous portable self-update
-    updater::cleanup_previous_update_artifacts();
-
     let state = Arc::new(AppState::initialize().expect("Failed to initialize ObsidianRBX state"));
+
+    // Clean up any partial update downloads and append startup marker to logs/obsidian.log
+    {
+        let vault = state.vault.blocking_lock();
+        let layout = vault.layout().clone();
+        updater::cleanup_previous_update_artifacts(&layout.updates_dir);
+        let log_path = layout.logs_dir.join("obsidian.log");
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+        {
+            use std::io::Write;
+            let _ = writeln!(
+                f,
+                "[{}] [INFO] ObsidianRBX v{} started (mode={}, root={})",
+                chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC"),
+                updater::CURRENT_VERSION,
+                if layout.is_installed_mode { "installed" } else { "workspace" },
+                layout.root_dir.display()
+            );
+        }
+    }
 
     let boot_state = Arc::clone(&state);
     let close_state = Arc::clone(&state);

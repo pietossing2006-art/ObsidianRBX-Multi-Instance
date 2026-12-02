@@ -84,9 +84,7 @@ export const UpdateModal: React.FC<Props> = ({ update, onClose, onSkipVersion, o
           <div className="flex items-center justify-between">
             <span className="text-zinc-400">Package Type</span>
             <span className="text-zinc-200 font-medium">
-              {update.assetKind === "installer"
-                ? "ObsidianRBX Setup Installer"
-                : "Atomic Portable Executable"}
+              ObsidianRBX Windows Installer
             </span>
           </div>
           <div className="flex items-center justify-between">

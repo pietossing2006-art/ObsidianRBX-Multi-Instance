@@ -5,7 +5,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
@@ -15,20 +15,16 @@ pub const GITHUB_REPO: &str = "pietossing2006-art/ObsidianRBX-Multi-Instance";
 const ALLOWED_RELEASE_PREFIX: &str =
     "https://github.com/pietossing2006-art/ObsidianRBX-Multi-Instance/releases/download/";
 
-/// Remove leftover `.old` executable left behind by a previous atomic portable self-update.
-pub fn cleanup_previous_update_artifacts() {
-    if let Ok(exe) = std::env::current_exe() {
-        let old = old_exe_path(&exe);
-        if old.exists() {
-            let _ = fs::remove_file(&old);
+/// Remove temporary partial download files from the installed `updates/` directory.
+pub fn cleanup_previous_update_artifacts(updates_dir: &Path) {
+    if let Ok(entries) = fs::read_dir(updates_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("tmp") {
+                let _ = fs::remove_file(&p);
+            }
         }
     }
-}
-
-fn old_exe_path(exe: &Path) -> PathBuf {
-    let mut os = exe.as_os_str().to_os_string();
-    os.push(".old");
-    PathBuf::from(os)
 }
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -135,31 +131,17 @@ pub async fn check_github_updates(include_prerelease: bool) -> Result<UpdateChec
 
     let assets = release["assets"].as_array().cloned().unwrap_or_default();
 
-    // Prefer ObsidianRBX-Setup.exe, fallback to standalone ObsidianRBX.exe / *.exe
-    let chosen_asset = assets
-        .iter()
-        .find(|a| {
-            let n = a["name"].as_str().unwrap_or("").to_lowercase();
-            n.contains("setup") && n.ends_with(".exe")
-        })
-        .or_else(|| {
-            assets.iter().find(|a| {
-                let n = a["name"].as_str().unwrap_or("").to_lowercase();
-                n.ends_with(".exe")
-            })
-        });
+    // Strictly match the official ObsidianRBX-Setup.exe Windows installer (never portable standalone .exe)
+    let chosen_asset = assets.iter().find(|a| {
+        let n = a["name"].as_str().unwrap_or("").to_lowercase();
+        n.contains("setup") && n.ends_with(".exe")
+    });
 
     let asset_name = chosen_asset.and_then(|a| a["name"].as_str().map(String::from));
     let download_url =
         chosen_asset.and_then(|a| a["browser_download_url"].as_str().map(String::from));
     let asset_size = chosen_asset.and_then(|a| a["size"].as_u64());
-    let asset_kind = asset_name.as_deref().map(|n| {
-        if n.to_lowercase().contains("setup") {
-            "installer".to_string()
-        } else {
-            "portable".to_string()
-        }
-    });
+    let asset_kind = asset_name.as_ref().map(|_| "installer".to_string());
 
     // Prefer GitHub's native asset `digest` ("sha256:<64 hex>"), fallback to SHA256SUMS.txt / <asset>.sha256
     let mut expected_sha256: Option<String> = chosen_asset
@@ -261,12 +243,14 @@ fn emit_update_progress(
     );
 }
 
-/// Stream-download an official GitHub Release asset, verify SHA-256, and apply via installer or atomic swap.
+/// Stream-download the official `ObsidianRBX-Setup.exe` from GitHub Releases into `<install_dir>/updates`,
+/// verify its SHA-256 checksum, record update history, and launch the installer to upgrade in-place.
 pub async fn download_and_apply_github_update(
     app: &AppHandle,
+    updates_dir: &Path,
     download_url: &str,
     asset_name: Option<&str>,
-    asset_kind: &str,
+    _asset_kind: &str,
     expected_sha256: Option<&str>,
 ) -> Result<String> {
     if !download_url.starts_with(ALLOWED_RELEASE_PREFIX) {
@@ -299,17 +283,13 @@ pub async fn download_and_apply_github_update(
     }
 
     let total_bytes = resp.content_length().unwrap_or(0);
-    let temp_dir = std::env::temp_dir().join("ObsidianRBX-Update");
-    fs::create_dir_all(&temp_dir)?;
+    fs::create_dir_all(updates_dir)?;
     let filename = asset_name
         .filter(|n| !n.is_empty())
-        .unwrap_or(if asset_kind == "installer" {
-            "ObsidianRBX-Setup.exe"
-        } else {
-            "ObsidianRBX-update.exe"
-        });
-    let dest_path = temp_dir.join(filename);
-    let mut file = File::create(&dest_path).context("Failed to create temp update file")?;
+        .unwrap_or("ObsidianRBX-Setup.exe");
+    let tmp_path = updates_dir.join(format!("{filename}.tmp"));
+    let dest_path = updates_dir.join(filename);
+    let mut file = File::create(&tmp_path).context("Failed to create staged installer file")?;
 
     let mut hasher = Sha256::new();
     let mut downloaded = 0u64;
@@ -359,7 +339,7 @@ pub async fn download_and_apply_github_update(
 
     if let Some(expected) = expected_sha256.filter(|s| !s.is_empty()) {
         if actual_sha != expected.to_lowercase() {
-            let _ = fs::remove_file(&dest_path);
+            let _ = fs::remove_file(&tmp_path);
             bail!(
                 "SHA-256 mismatch! Expected {}, got {}. Aborted update.",
                 expected,
@@ -368,61 +348,64 @@ pub async fn download_and_apply_github_update(
         }
     }
 
-    apply_verified_binary(app, &dest_path, asset_kind)
+    if dest_path.exists() {
+        let _ = fs::remove_file(&dest_path);
+    }
+    fs::rename(&tmp_path, &dest_path).context("Failed to finalize staged installer")?;
+
+    // Record verified update attempt inside updates/update-history.json
+    let history_path = updates_dir.join("update-history.json");
+    let mut history: Vec<Value> = fs::read_to_string(&history_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    history.insert(
+        0,
+        serde_json::json!({
+            "timestamp": chrono::Utc::now().to_rfc3339(),
+            "fromVersion": CURRENT_VERSION,
+            "asset": filename,
+            "sha256": actual_sha,
+            "bytes": downloaded,
+            "downloadUrl": download_url,
+        }),
+    );
+    history.truncate(20);
+    if let Ok(json) = serde_json::to_string_pretty(&history) {
+        let _ = fs::write(&history_path, json);
+    }
+
+    launch_verified_installer(app, &dest_path)
 }
 
-fn apply_verified_binary(app: &AppHandle, binary_path: &Path, kind: &str) -> Result<String> {
-    if !binary_path.exists() {
-        bail!("Update package not found at `{}`", binary_path.display());
+fn launch_verified_installer(app: &AppHandle, installer_path: &Path) -> Result<String> {
+    if !installer_path.exists() {
+        bail!("Verified installer not found at `{}`", installer_path.display());
     }
 
-    emit_update_progress(app, "applying", 98, 0, 0, "Applying verified GitHub update...");
+    emit_update_progress(
+        app,
+        "applying",
+        98,
+        0,
+        0,
+        "Launching verified ObsidianRBX Setup...",
+    );
 
-    let is_installer = kind == "installer"
-        || binary_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(|n| n.to_lowercase().contains("setup"))
-            .unwrap_or(false);
-
-    if is_installer {
-        Command::new(binary_path)
-            .spawn()
-            .context("Failed to launch ObsidianRBX-Setup.exe")?;
-        emit_update_progress(
-            app,
-            "restarting",
-            100,
-            0,
-            0,
-            "Installer launched - closing ObsidianRBX...",
-        );
-        app.exit(0);
-        return Ok("Launched installer update".to_string());
-    }
-
-    let current_exe = std::env::current_exe().context("Cannot locate current executable")?;
-    let backup_exe = old_exe_path(&current_exe);
-    if backup_exe.exists() {
-        let _ = fs::remove_file(&backup_exe);
-    }
-
-    fs::rename(&current_exe, &backup_exe)
-        .context("Failed to stage current executable for atomic swap")?;
-
-    if let Err(copy_err) = fs::copy(binary_path, &current_exe) {
-        let _ = fs::rename(&backup_exe, &current_exe);
-        bail!("Failed to copy updated binary (rolled back cleanly): {copy_err}");
-    }
-
-    let _ = fs::remove_file(binary_path);
-    Command::new(&current_exe)
+    Command::new(installer_path)
         .spawn()
-        .context("Updated binary written, but failed to relaunch automatically")?;
+        .context("Failed to launch ObsidianRBX-Setup.exe")?;
 
-    emit_update_progress(app, "restarting", 100, 0, 0, "Relaunching updated ObsidianRBX...");
+    emit_update_progress(
+        app,
+        "restarting",
+        100,
+        0,
+        0,
+        "Installer launched — closing ObsidianRBX to complete upgrade...",
+    );
     app.exit(0);
-    Ok("Applied portable update and relaunched".to_string())
+    Ok("Launched verified installer upgrade".to_string())
 }
 
 #[cfg(test)]

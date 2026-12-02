@@ -14,8 +14,149 @@ use std::path::{Path, PathBuf};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+#[derive(Debug, Clone)]
+pub struct ProgramLayout {
+    pub root_dir: PathBuf,
+    pub is_installed_mode: bool,
+    pub vault_dir: PathBuf,
+    pub config_dir: PathBuf,
+    pub squads_dir: PathBuf,
+    pub backups_dir: PathBuf,
+    pub logs_dir: PathBuf,
+    pub cache_dir: PathBuf,
+    pub updates_dir: PathBuf,
+    pub resources_dir: PathBuf,
+}
+
+fn dir_is_writable(dir: &Path) -> bool {
+    let probe = dir.join(".obsidian_write_probe.tmp");
+    if fs::write(&probe, b"ok").is_ok() {
+        let _ = fs::remove_file(&probe);
+        true
+    } else {
+        false
+    }
+}
+
+/// Resolve the full installed program directory layout.
+/// When running from an installed ObsidianRBX directory (containing `app-manifest.json` or
+/// `install.lock`), stores all working folders (`vault/`, `config/`, `squads/`, `backups/`,
+/// `logs/`, `cache/`, `updates/`, `resources/`) directly inside the program folder if writable.
+pub fn resolve_program_layout() -> Result<ProgramLayout> {
+    let mut is_installed_mode = false;
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+
+    let root_dir = if let Some(ref ed) = exe_dir {
+        let installed_marker =
+            ed.join("app-manifest.json").exists() || ed.join("install.lock").exists();
+        if installed_marker && dir_is_writable(ed) {
+            is_installed_mode = true;
+            ed.clone()
+        } else if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            if installed_marker {
+                is_installed_mode = true;
+            }
+            PathBuf::from(local).join("ObsidianRBX")
+        } else if let Some(proj) = ProjectDirs::from("com", "ObsidianRBX", "ObsidianRBX") {
+            proj.data_dir().to_path_buf()
+        } else {
+            PathBuf::from("ObsidianRBXData")
+        }
+    } else if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        PathBuf::from(local).join("ObsidianRBX")
+    } else {
+        PathBuf::from("ObsidianRBXData")
+    };
+
+    let layout = ProgramLayout {
+        vault_dir: root_dir.join("vault"),
+        config_dir: root_dir.join("config"),
+        squads_dir: root_dir.join("squads"),
+        backups_dir: root_dir.join("backups"),
+        logs_dir: root_dir.join("logs"),
+        cache_dir: root_dir.join("cache"),
+        updates_dir: root_dir.join("updates"),
+        resources_dir: root_dir.join("resources"),
+        root_dir,
+        is_installed_mode,
+    };
+
+    for dir in [
+        &layout.vault_dir,
+        &layout.config_dir,
+        &layout.squads_dir,
+        &layout.backups_dir,
+        &layout.logs_dir,
+        &layout.cache_dir,
+        &layout.updates_dir,
+        &layout.resources_dir,
+    ] {
+        fs::create_dir_all(dir)
+            .with_context(|| format!("Failed to create ObsidianRBX folder `{}`", dir.display()))?;
+    }
+
+    Ok(layout)
+}
+
+/// Non-destructively migrate data from legacy v1.0/v1.1 `%AppData%\ObsidianRBX\ObsidianRBX\data`
+/// into the new structured `vault/`, `config/`, `squads/`, and `backups/` folders.
+fn migrate_legacy_appdata(layout: &ProgramLayout) {
+    let Some(proj) = ProjectDirs::from("com", "ObsidianRBX", "ObsidianRBX") else {
+        return;
+    };
+    let legacy = proj.data_dir();
+    if !legacy.exists() || legacy == layout.root_dir {
+        return;
+    }
+
+    let pairs = [
+        (legacy.join("vault.orb"), layout.vault_dir.join("vault.orb")),
+        (
+            legacy.join("settings.json"),
+            layout.config_dir.join("settings.json"),
+        ),
+        (
+            legacy.join("favorites.json"),
+            layout.squads_dir.join("favorites.json"),
+        ),
+        (
+            legacy.join("recents.json"),
+            layout.squads_dir.join("recents.json"),
+        ),
+        (
+            legacy.join("squads.json"),
+            layout.squads_dir.join("squads.json"),
+        ),
+    ];
+
+    for (src, dst) in pairs {
+        if src.exists() && !dst.exists() {
+            let _ = fs::copy(&src, &dst);
+        }
+    }
+
+    let legacy_backups = legacy.join("backups");
+    if legacy_backups.exists() {
+        if let Ok(entries) = fs::read_dir(&legacy_backups) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file() {
+                    if let Some(name) = p.file_name() {
+                        let dst = layout.backups_dir.join(name);
+                        if !dst.exists() {
+                            let _ = fs::copy(&p, &dst);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub struct VaultManager {
-    data_dir: PathBuf,
+    layout: ProgramLayout,
     vault_path: PathBuf,
     settings_path: PathBuf,
     favorites_path: PathBuf,
@@ -34,24 +175,32 @@ pub struct VaultManager {
 
 impl VaultManager {
     pub fn new() -> Result<Self> {
-        let data_dir = if let Some(proj) = ProjectDirs::from("com", "ObsidianRBX", "ObsidianRBX") {
-            proj.data_dir().to_path_buf()
-        } else {
-            PathBuf::from("ObsidianRBXData")
-        };
-        let backups_dir = data_dir.join("backups");
-        fs::create_dir_all(&backups_dir).context("Failed to create ObsidianRBX data directory")?;
+        let layout = resolve_program_layout()?;
+        migrate_legacy_appdata(&layout);
 
-        let vault_path = data_dir.join("vault.orb");
-        let settings_path = data_dir.join("settings.json");
-        let favorites_path = data_dir.join("favorites.json");
-        let recents_path = data_dir.join("recents.json");
-        let squads_path = data_dir.join("squads.json");
+        // Ensure persistent anonymous local device identifier exists inside config/
+        let device_id_path = layout.config_dir.join("device.id");
+        if !device_id_path.exists() {
+            let _ = fs::write(&device_id_path, Uuid::new_v4().to_string());
+        }
+
+        let vault_path = layout.vault_dir.join("vault.orb");
+        let settings_path = layout.config_dir.join("settings.json");
+        let favorites_path = layout.squads_dir.join("favorites.json");
+        let recents_path = layout.squads_dir.join("recents.json");
+        let squads_path = layout.squads_dir.join("squads.json");
+        let backups_dir = layout.backups_dir.clone();
 
         let settings: AppSettings = fs::read_to_string(&settings_path)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
+
+        if !settings_path.exists() {
+            if let Ok(json) = serde_json::to_string_pretty(&settings) {
+                let _ = fs::write(&settings_path, json);
+            }
+        }
 
         let favorites: Vec<FavoriteGame> = fs::read_to_string(&favorites_path)
             .ok()
@@ -69,7 +218,7 @@ impl VaultManager {
             .unwrap_or_default();
 
         let mut mgr = Self {
-            data_dir,
+            layout,
             vault_path,
             settings_path,
             favorites_path,
@@ -102,7 +251,19 @@ impl VaultManager {
     }
 
     pub fn data_dir(&self) -> &Path {
-        &self.data_dir
+        &self.layout.root_dir
+    }
+
+    pub fn layout(&self) -> &ProgramLayout {
+        &self.layout
+    }
+
+    pub fn logs_dir(&self) -> &Path {
+        &self.layout.logs_dir
+    }
+
+    pub fn updates_dir(&self) -> &Path {
+        &self.layout.updates_dir
     }
 
     pub fn detect_legacy_ram_path() -> Option<String> {
@@ -579,6 +740,10 @@ impl VaultManager {
 
     pub fn save_settings(&mut self, settings: AppSettings) -> Result<AppSettings> {
         self.settings = settings.clone();
+        if self.settings_path.exists() {
+            let bak = self.settings_path.with_extension("json.bak");
+            let _ = fs::copy(&self.settings_path, &bak);
+        }
         let json = serde_json::to_string_pretty(&self.settings)?;
         let tmp = self.settings_path.with_extension("json.tmp");
         fs::write(&tmp, json)?;
