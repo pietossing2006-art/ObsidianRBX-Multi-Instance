@@ -5,12 +5,15 @@ pub mod local_api;
 pub mod login_webview;
 pub mod models;
 pub mod roblox_api;
+pub mod tray;
 pub mod updater;
 pub mod vault;
+pub mod watchdog;
 pub mod win32;
 
 use commands::AppState;
 use std::sync::Arc;
+use tauri::WindowEvent;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -23,19 +26,51 @@ pub fn run() {
 
     let state = Arc::new(AppState::initialize().expect("Failed to initialize ObsidianRBX state"));
 
-    // Auto-start Local REST API if enabled in settings
     let boot_state = Arc::clone(&state);
+    let close_state = Arc::clone(&state);
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(state)
-        .setup(move |_app| {
-            tauri::async_runtime::spawn(async move {
-                let cfg = boot_state.vault.lock().await.settings().local_api;
-                if cfg.enabled {
-                    let mut api = boot_state.local_api.lock().await;
-                    let _ = api.start(Arc::clone(&boot_state), cfg.port).await;
+        .on_window_event(move |window, event| {
+            if window.label() == "main" {
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    let minimize = close_state
+                        .vault
+                        .try_lock()
+                        .map(|v| v.settings().minimize_to_tray)
+                        .unwrap_or(false);
+                    if minimize {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
                 }
+            }
+        })
+        .setup(move |app| {
+            let handle = app.handle().clone();
+            let tray_state = Arc::clone(&boot_state);
+            let _ = tray::setup_system_tray(&handle, Arc::clone(&tray_state));
+
+            // Spawn Crash & Disconnect Auto-Rejoin Watchdog
+            watchdog::spawn_watchdog_loop(Arc::clone(&boot_state));
+
+            // Start Local REST API & register global Tile hotkey on startup
+            tauri::async_runtime::spawn(async move {
+                let settings = boot_state.vault.lock().await.settings();
+                if settings.local_api.enabled {
+                    let mut api = boot_state.local_api.lock().await;
+                    let _ = api
+                        .start(Arc::clone(&boot_state), settings.local_api.port)
+                        .await;
+                }
+                let _ = tray::sync_global_tile_hotkey(
+                    &handle,
+                    Arc::clone(&boot_state),
+                    settings.enable_global_tile_hotkey,
+                    &settings.tile_hotkey,
+                );
             });
             Ok(())
         })
@@ -55,10 +90,11 @@ pub fn run() {
             commands::reveal_account_cookie,
             commands::check_legacy_ram_locked,
             commands::import_legacy_ram_vault,
-            // Native WebView2 Login
+            // Native WebView2 Login & Account Browser
             commands::open_roblox_login,
             commands::capture_roblox_login,
             commands::close_roblox_login,
+            commands::open_account_browser,
             // Presence & Health
             commands::refresh_accounts_health,
             commands::refresh_presence_and_avatars,
@@ -102,6 +138,18 @@ pub fn run() {
             commands::check_for_updates,
             commands::skip_update_version,
             commands::download_and_install_update,
+            // Launch Squads
+            commands::list_squads,
+            commands::save_squad,
+            commands::delete_squad,
+            commands::launch_squad,
+            // Crash & Disconnect Watchdog
+            commands::get_watchdog_status,
+            commands::set_watchdog_session_paused,
+            commands::unwatch_session,
+            commands::clear_watchdog_sessions,
+            commands::force_rejoin_session,
+            commands::quit_application,
         ])
         .run(tauri::generate_context!())
         .expect("error while running ObsidianRBX");

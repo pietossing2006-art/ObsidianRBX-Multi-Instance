@@ -2,8 +2,8 @@ use crate::crypto::{
     decrypt_legacy_ram_accounts, decrypt_vault, encrypt_vault, inspect_vault_mode,
 };
 use crate::models::{
-    Account, AccountView, AppSettings, FavoriteGame, ImportResult, RecentGame, VaultMode,
-    VaultPayload, VaultStatus, WindowGeometry,
+    Account, AccountView, AppSettings, FavoriteGame, ImportResult, LaunchSquad, RecentGame,
+    VaultMode, VaultPayload, VaultStatus, WindowGeometry,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::Utc;
@@ -20,6 +20,7 @@ pub struct VaultManager {
     settings_path: PathBuf,
     favorites_path: PathBuf,
     recents_path: PathBuf,
+    squads_path: PathBuf,
     backups_dir: PathBuf,
     unlocked: bool,
     mode: Option<VaultMode>,
@@ -28,6 +29,7 @@ pub struct VaultManager {
     settings: AppSettings,
     favorites: Vec<FavoriteGame>,
     recents: Vec<RecentGame>,
+    squads: Vec<LaunchSquad>,
 }
 
 impl VaultManager {
@@ -44,6 +46,7 @@ impl VaultManager {
         let settings_path = data_dir.join("settings.json");
         let favorites_path = data_dir.join("favorites.json");
         let recents_path = data_dir.join("recents.json");
+        let squads_path = data_dir.join("squads.json");
 
         let settings: AppSettings = fs::read_to_string(&settings_path)
             .ok()
@@ -60,12 +63,18 @@ impl VaultManager {
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
 
+        let squads: Vec<LaunchSquad> = fs::read_to_string(&squads_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+
         let mut mgr = Self {
             data_dir,
             vault_path,
             settings_path,
             favorites_path,
             recents_path,
+            squads_path,
             backups_dir,
             unlocked: false,
             mode: None,
@@ -74,6 +83,7 @@ impl VaultManager {
             settings,
             favorites,
             recents,
+            squads,
         };
 
         // If a DPAPI vault already exists, auto-unlock seamlessly for the current Windows user
@@ -611,6 +621,48 @@ impl VaultManager {
         let json = serde_json::to_string_pretty(&self.recents)?;
         fs::write(&self.recents_path, json)?;
         Ok(self.recents.clone())
+    }
+
+    pub fn squads(&self) -> Vec<LaunchSquad> {
+        self.squads.clone()
+    }
+
+    pub fn get_squad(&self, id: &str) -> Result<LaunchSquad> {
+        self.squads
+            .iter()
+            .find(|s| s.id == id)
+            .cloned()
+            .ok_or_else(|| anyhow!("Squad `{id}` not found"))
+    }
+
+    pub fn upsert_squad(&mut self, mut squad: LaunchSquad) -> Result<Vec<LaunchSquad>> {
+        if squad.id.trim().is_empty() {
+            squad.id = Uuid::new_v4().to_string();
+        }
+        if let Some(existing) = self.squads.iter_mut().find(|s| s.id == squad.id) {
+            *existing = squad;
+        } else {
+            self.squads.insert(0, squad);
+        }
+        let json = serde_json::to_string_pretty(&self.squads)?;
+        fs::write(&self.squads_path, json)?;
+        Ok(self.squads.clone())
+    }
+
+    pub fn remove_squad(&mut self, id: &str) -> Result<Vec<LaunchSquad>> {
+        self.squads.retain(|s| s.id != id);
+        let json = serde_json::to_string_pretty(&self.squads)?;
+        fs::write(&self.squads_path, json)?;
+        Ok(self.squads.clone())
+    }
+
+    pub fn touch_squad_launched(&mut self, id: &str) -> Result<Vec<LaunchSquad>> {
+        if let Some(s) = self.squads.iter_mut().find(|s| s.id == id) {
+            s.last_launched = Some(Utc::now().to_rfc3339());
+            let json = serde_json::to_string_pretty(&self.squads)?;
+            fs::write(&self.squads_path, json)?;
+        }
+        Ok(self.squads.clone())
     }
 }
 

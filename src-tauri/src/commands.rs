@@ -4,12 +4,15 @@ use crate::local_api::LocalApiHandle;
 use crate::login_webview;
 use crate::models::{
     Account, AccountView, AppSettings, FastFlagsState, FavoriteGame, GameSearchItem, ImportResult,
-    LaunchOutcome, LaunchRequest, LocalApiConfig, LocalApiStatus, RecentGame, RunningInstance,
-    ServerPageResponse, SystemProtectionStatus, UpdateCheckResult, VaultMode, VaultStatus,
+    LaunchOutcome, LaunchRequest, LaunchSquad, LocalApiConfig, LocalApiStatus, RecentGame,
+    RunningInstance, ServerPageResponse, SystemProtectionStatus, UpdateCheckResult, VaultMode,
+    VaultStatus, WatchdogStatusSnapshot,
 };
 use crate::roblox_api::RobloxClient;
+use crate::tray;
 use crate::updater;
 use crate::vault::{generate_browser_tracker_id, VaultManager};
+use crate::watchdog::WatchdogManager;
 use crate::win32::ProtectionManager;
 use chrono::Utc;
 use serde::Serialize;
@@ -24,6 +27,7 @@ pub struct AppState {
     pub roblox: RobloxClient,
     pub protection: Mutex<ProtectionManager>,
     pub local_api: Mutex<LocalApiHandle>,
+    pub watchdog: Mutex<WatchdogManager>,
 }
 
 impl AppState {
@@ -40,6 +44,7 @@ impl AppState {
             roblox,
             protection: Mutex::new(protection),
             local_api: Mutex::new(LocalApiHandle::new()),
+            watchdog: Mutex::new(WatchdogManager::new()),
         })
     }
 }
@@ -326,6 +331,32 @@ pub async fn close_roblox_login(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+#[tauri::command]
+pub async fn open_account_browser(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    account_id: String,
+    target_url: Option<String>,
+) -> Result<(), String> {
+    let acc = state
+        .vault
+        .lock()
+        .await
+        .get_account(&account_id)
+        .map_err(err_str)?;
+    let url = target_url
+        .filter(|u| !u.trim().is_empty())
+        .unwrap_or_else(|| "https://www.roblox.com/home".to_string());
+    login_webview::open_signed_in_account_browser(
+        &app,
+        &acc.id,
+        &acc.username,
+        &acc.security_token,
+        &url,
+    )
+    .map_err(err_str)
+}
+
 // ---------- Live Refresh (Health, Robux, Avatars, Presence) ----------
 
 #[tauri::command]
@@ -465,6 +496,14 @@ pub async fn refresh_presence_and_avatars(
 pub async fn execute_launch(
     state: &Arc<AppState>,
     req: LaunchRequest,
+) -> Result<Vec<LaunchOutcome>, String> {
+    execute_launch_internal(state, req, false).await
+}
+
+pub async fn execute_launch_internal(
+    state: &Arc<AppState>,
+    req: LaunchRequest,
+    is_watchdog_relaunch: bool,
 ) -> Result<Vec<LaunchOutcome>, String> {
     let settings = state.vault.lock().await.settings();
 
@@ -679,6 +718,26 @@ pub async fn execute_launch(
                             }
                         });
                     }
+                }
+                // Enroll into Crash & Disconnect Watchdog if enabled
+                if settings.watchdog.enabled || is_watchdog_relaunch {
+                    let effective_req = LaunchRequest {
+                        account_ids: vec![acc.id.clone()],
+                        place_id: if target_place > 0 { Some(target_place) } else { req.place_id },
+                        job_id: target_job.clone(),
+                        vip_link: req.vip_link.clone(),
+                        follow_username: req.follow_username.clone(),
+                        shuffle_server: req.shuffle_server,
+                        shuffle_lowest: req.shuffle_lowest,
+                    };
+                    state.watchdog.lock().await.register_launch(
+                        acc.id.clone(),
+                        acc.username.clone(),
+                        acc.user_id,
+                        acc.browser_tracker_id.clone(),
+                        &effective_req,
+                        is_watchdog_relaunch,
+                    );
                 }
                 outcomes.push(LaunchOutcome {
                     account_id: acc.id.clone(),
@@ -1184,6 +1243,7 @@ pub async fn get_settings(state: State<'_, Arc<AppState>>) -> Result<AppSettings
 
 #[tauri::command]
 pub async fn update_settings(
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     settings: AppSettings,
 ) -> Result<AppSettings, String> {
@@ -1198,6 +1258,12 @@ pub async fn update_settings(
         prot.set_multi_roblox(saved.multi_roblox);
         prot.set_cookie_lock_773(saved.cookie_lock_773);
     }
+    let _ = tray::sync_global_tile_hotkey(
+        &app,
+        Arc::clone(&state),
+        saved.enable_global_tile_hotkey,
+        &saved.tile_hotkey,
+    );
     Ok(saved)
 }
 
@@ -1295,4 +1361,176 @@ pub async fn download_and_install_update(
     )
     .await
     .map_err(err_str)
+}
+
+// ---------- Launch Squads / Presets ----------
+
+#[tauri::command]
+pub async fn list_squads(state: State<'_, Arc<AppState>>) -> Result<Vec<LaunchSquad>, String> {
+    Ok(state.vault.lock().await.squads())
+}
+
+#[tauri::command]
+pub async fn save_squad(
+    state: State<'_, Arc<AppState>>,
+    squad: LaunchSquad,
+) -> Result<Vec<LaunchSquad>, String> {
+    state
+        .vault
+        .lock()
+        .await
+        .upsert_squad(squad)
+        .map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn delete_squad(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+) -> Result<Vec<LaunchSquad>, String> {
+    state.vault.lock().await.remove_squad(&id).map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn launch_squad(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+) -> Result<Vec<LaunchOutcome>, String> {
+    let squad = state.vault.lock().await.get_squad(&id).map_err(err_str)?;
+    if squad.account_ids.is_empty() {
+        return Err("This squad has no accounts assigned".into());
+    }
+
+    // Apply optional per-squad FPS cap before launching
+    if let Some(fps) = squad.override_fps {
+        let mut s = state.vault.lock().await.settings();
+        s.unlock_fps = true;
+        s.max_fps = fps;
+        let _ = fastflags::apply_fast_flags(&s, None);
+    }
+
+    let req = LaunchRequest {
+        account_ids: squad.account_ids.clone(),
+        place_id: squad.place_id,
+        job_id: squad.job_id.clone(),
+        vip_link: squad.vip_link.clone(),
+        follow_username: squad.follow_username.clone(),
+        shuffle_server: squad.shuffle_server,
+        shuffle_lowest: squad.shuffle_lowest,
+    };
+
+    let outcomes = execute_launch(&state, req).await?;
+    let _ = state.vault.lock().await.touch_squad_launched(&id);
+
+    // Pause watchdog sessions for this squad if squad opted out
+    if !squad.enable_watchdog {
+        let mut wd = state.watchdog.lock().await;
+        for acc_id in &squad.account_ids {
+            wd.unwatch(acc_id);
+        }
+    }
+
+    // Optional automatic window tiling once the squad's windows open
+    if squad.auto_tile {
+        let tile_state = Arc::clone(&state);
+        let expected_count = outcomes.iter().filter(|o| o.success).count();
+        let cols = squad.tile_columns;
+        if expected_count > 0 {
+            tokio::spawn(async move {
+                for _ in 0..25 {
+                    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+                    let accounts = tile_state
+                        .vault
+                        .lock()
+                        .await
+                        .accounts_cloned()
+                        .unwrap_or_default();
+                    let ready = tokio::task::spawn_blocking({
+                        let a = accounts.clone();
+                        move || {
+                            crate::win32::list_roblox_instances(&a)
+                                .into_iter()
+                                .filter(|i| i.hwnd != 0)
+                                .count()
+                        }
+                    })
+                    .await
+                    .unwrap_or(0);
+                    if ready >= expected_count {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            crate::win32::tile_roblox_windows(&accounts, cols, 6)
+                        })
+                        .await;
+                        break;
+                    }
+                }
+            });
+        }
+    }
+
+    Ok(outcomes)
+}
+
+// ---------- Crash & Disconnect Watchdog ----------
+
+#[tauri::command]
+pub async fn get_watchdog_status(
+    state: State<'_, Arc<AppState>>,
+) -> Result<WatchdogStatusSnapshot, String> {
+    let cfg = state.vault.lock().await.settings().watchdog;
+    let wd = state.watchdog.lock().await;
+    Ok(wd.snapshot(cfg.enabled, cfg.max_retries))
+}
+
+#[tauri::command]
+pub async fn set_watchdog_session_paused(
+    state: State<'_, Arc<AppState>>,
+    account_id: String,
+    paused: bool,
+) -> Result<WatchdogStatusSnapshot, String> {
+    let cfg = state.vault.lock().await.settings().watchdog;
+    let mut wd = state.watchdog.lock().await;
+    wd.set_paused(&account_id, paused);
+    Ok(wd.snapshot(cfg.enabled, cfg.max_retries))
+}
+
+#[tauri::command]
+pub async fn unwatch_session(
+    state: State<'_, Arc<AppState>>,
+    account_id: String,
+) -> Result<WatchdogStatusSnapshot, String> {
+    let cfg = state.vault.lock().await.settings().watchdog;
+    let mut wd = state.watchdog.lock().await;
+    wd.unwatch(&account_id);
+    Ok(wd.snapshot(cfg.enabled, cfg.max_retries))
+}
+
+#[tauri::command]
+pub async fn clear_watchdog_sessions(
+    state: State<'_, Arc<AppState>>,
+) -> Result<WatchdogStatusSnapshot, String> {
+    let cfg = state.vault.lock().await.settings().watchdog;
+    let mut wd = state.watchdog.lock().await;
+    wd.clear_all();
+    Ok(wd.snapshot(cfg.enabled, cfg.max_retries))
+}
+
+#[tauri::command]
+pub async fn force_rejoin_session(
+    state: State<'_, Arc<AppState>>,
+    account_id: String,
+) -> Result<Vec<LaunchOutcome>, String> {
+    let req = {
+        let wd = state.watchdog.lock().await;
+        wd.build_rejoin_request(&account_id)
+            .ok_or_else(|| "Session is not currently tracked by Watchdog".to_string())?
+            .1
+    };
+    execute_launch_internal(&state, req, false).await
+}
+
+#[tauri::command]
+pub async fn quit_application(app: AppHandle) -> Result<(), String> {
+    app.exit(0);
+    Ok(())
 }

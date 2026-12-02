@@ -14,6 +14,7 @@ import {
   ShieldAlert,
   Gamepad2,
   Circle,
+  Globe,
 } from "lucide-react";
 import type { AccountView, RunningInstance } from "../types";
 import { RobuxSvg } from "./ObsidianIcons";
@@ -25,6 +26,7 @@ interface Props {
   onToggleSelect: (id: string) => void;
   onSelectAll: (ids: string[]) => void;
   onInspect: (account: AccountView) => void;
+  onOpenBrowser: (account: AccountView) => Promise<void>;
   onLaunchSelected: (ids?: string[]) => Promise<void>;
   onRefreshHealth: (ids?: string[]) => Promise<void>;
   onDeleteSelected: (ids: string[]) => Promise<void>;
@@ -76,6 +78,7 @@ export const AccountsView: React.FC<Props> = ({
   onToggleSelect,
   onSelectAll,
   onInspect,
+  onOpenBrowser,
   onLaunchSelected,
   onRefreshHealth,
   onDeleteSelected,
@@ -382,6 +385,14 @@ export const AccountsView: React.FC<Props> = ({
                     onClick={(e) => e.stopPropagation()}
                   >
                     <button
+                      onClick={() => onOpenBrowser(acc)}
+                      className="btn-secondary rounded-lg px-2 py-1 text-[11px] font-medium flex items-center gap-1"
+                      title="Open signed-in isolated WebView2 browser"
+                    >
+                      <Globe className="w-3 h-3 text-sky-300" />
+                      Web
+                    </button>
+                    <button
                       onClick={() => onInspect(acc)}
                       className="btn-secondary rounded-lg px-2.5 py-1 text-[11px] font-medium flex items-center gap-1"
                     >
@@ -477,6 +488,13 @@ export const AccountsView: React.FC<Props> = ({
                       className="py-2.5 px-4 text-right space-x-1.5"
                       onClick={(e) => e.stopPropagation()}
                     >
+                      <button
+                        onClick={() => onOpenBrowser(acc)}
+                        className="btn-secondary rounded-lg px-2 py-1 text-[11px]"
+                        title="Open isolated browser"
+                      >
+                        Web
+                      </button>
                       <button
                         onClick={() => onInspect(acc)}
                         className="btn-secondary rounded-lg px-2.5 py-1 text-[11px]"

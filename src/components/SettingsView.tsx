@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   Shield,
   Save,
@@ -7,6 +7,9 @@ import {
   Download,
   CheckCircle2,
   RefreshCw,
+  Power,
+  Keyboard,
+  ShieldCheck,
 } from "lucide-react";
 import { api } from "../api";
 import type {
@@ -50,6 +53,10 @@ export const SettingsView: React.FC<Props> = ({
   const [newPassword, setNewPassword] = useState("");
   const [busy, setBusy] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
+
+  useEffect(() => {
+    setDraft(settings);
+  }, [settings]);
 
   const handleCheckUpdateNow = async () => {
     setCheckingUpdate(true);
@@ -232,14 +239,253 @@ export const SettingsView: React.FC<Props> = ({
           </div>
         </div>
 
-        <button
-          type="submit"
-          disabled={busy}
-          className="btn-primary rounded-xl px-5 py-2.5 text-xs font-semibold flex items-center gap-2"
-        >
-          <Save className="w-3.5 h-3.5" />
-          Save Settings
-        </button>
+        {/* System Tray & Global Tile Hotkey */}
+        <div className="pt-3 border-t border-white/[0.06] space-y-3">
+          <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-zinc-500">
+            <Keyboard className="w-3.5 h-3.5 text-sky-400" />
+            System Tray & Global Hotkey
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <label className="flex items-start gap-3 p-3.5 rounded-xl bg-white/[0.025] border border-white/[0.06] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={draft.minimizeToTray}
+                onChange={(e) => setDraft({ ...draft, minimizeToTray: e.target.checked })}
+                className="mt-0.5 accent-violet-500"
+              />
+              <div>
+                <div className="text-xs font-semibold text-white">Minimize to System Tray on Close</div>
+                <div className="text-[11px] text-zinc-400">
+                  Keeps Watchdog, Error 773 lock, and Multi-Instance running quietly when clicking X. Right-click the tray icon to Quit.
+                </div>
+              </div>
+            </label>
+
+            <label className="flex items-start gap-3 p-3.5 rounded-xl bg-white/[0.025] border border-white/[0.06] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={draft.enableGlobalTileHotkey}
+                onChange={(e) =>
+                  setDraft({ ...draft, enableGlobalTileHotkey: e.target.checked })
+                }
+                className="mt-0.5 accent-violet-500"
+              />
+              <div>
+                <div className="text-xs font-semibold text-white">Global Auto-Tile Hotkey</div>
+                <div className="text-[11px] text-zinc-400">
+                  Press your hotkey anywhere in Windows to snap all active Roblox clients into a clean grid.
+                </div>
+              </div>
+            </label>
+          </div>
+
+          <div className="flex flex-wrap items-end gap-3">
+            <div className="w-56">
+              <label className="block text-[11px] text-zinc-400 mb-1">Tile Shortcut</label>
+              <input
+                value={draft.tileHotkey}
+                disabled={!draft.enableGlobalTileHotkey}
+                onChange={(e) => setDraft({ ...draft, tileHotkey: e.target.value })}
+                placeholder="Ctrl+Shift+T"
+                className="obsidian-input w-full rounded-xl px-3 py-2 text-xs font-mono disabled:opacity-45"
+              />
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {["Ctrl+Shift+T", "Alt+Shift+T", "Ctrl+Alt+T"].map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  disabled={!draft.enableGlobalTileHotkey}
+                  onClick={() => setDraft({ ...draft, tileHotkey: preset })}
+                  className={`rounded-lg px-2.5 py-2 text-[11px] font-mono border transition disabled:opacity-40 ${
+                    draft.tileHotkey === preset
+                      ? "bg-violet-500/20 border-violet-400/45 text-violet-200"
+                      : "bg-white/[0.03] border-white/[0.08] text-zinc-400 hover:text-zinc-200"
+                  }`}
+                >
+                  {preset}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        {/* Crash & Disconnect Auto-Rejoin Watchdog */}
+        <div className="pt-3 border-t border-white/[0.06] space-y-3">
+          <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-zinc-500">
+            <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
+            Crash & Disconnect Auto-Rejoin Watchdog
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <label className="flex items-start gap-3 p-3.5 rounded-xl bg-white/[0.025] border border-white/[0.06] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={draft.watchdog.enabled}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    watchdog: { ...draft.watchdog, enabled: e.target.checked },
+                  })
+                }
+                className="mt-0.5 accent-emerald-500"
+              />
+              <div>
+                <div className="text-xs font-semibold text-white">Enable Auto-Rejoin Watchdog</div>
+                <div className="text-[11px] text-zinc-400">
+                  Native Rust supervisor that tails Roblox logs (zero handle.bin) and automatically relaunches dropped sessions.
+                </div>
+              </div>
+            </label>
+
+            <label className="flex items-start gap-3 p-3.5 rounded-xl bg-white/[0.025] border border-white/[0.06] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={draft.watchdog.relaunchOnCrash}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    watchdog: { ...draft.watchdog, relaunchOnCrash: e.target.checked },
+                  })
+                }
+                className="mt-0.5 accent-violet-500"
+              />
+              <div>
+                <div className="text-xs font-semibold text-white">Relaunch on Process Crash</div>
+                <div className="text-[11px] text-zinc-400">
+                  Rejoins automatically if a watched RobloxPlayerBeta.exe process vanishes unexpectedly.
+                </div>
+              </div>
+            </label>
+
+            <label className="flex items-start gap-3 p-3.5 rounded-xl bg-white/[0.025] border border-white/[0.06] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={draft.watchdog.relaunchOnDisconnect}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    watchdog: { ...draft.watchdog, relaunchOnDisconnect: e.target.checked },
+                  })
+                }
+                className="mt-0.5 accent-violet-500"
+              />
+              <div>
+                <div className="text-xs font-semibold text-white">Relaunch on Kick / Error 277 / 279</div>
+                <div className="text-[11px] text-zinc-400">
+                  Detects disconnect prompts & idle timeouts directly from Roblox client logs and reconnects.
+                </div>
+              </div>
+            </label>
+
+            <label className="flex items-start gap-3 p-3.5 rounded-xl bg-white/[0.025] border border-white/[0.06] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={draft.watchdog.relaunchOnHomeApp}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    watchdog: { ...draft.watchdog, relaunchOnHomeApp: e.target.checked },
+                  })
+                }
+                className="mt-0.5 accent-violet-500"
+              />
+              <div>
+                <div className="text-xs font-semibold text-white">Relaunch on Home App Fallback</div>
+                <div className="text-[11px] text-zinc-400">
+                  Rejoins when a client gets dropped back to the Roblox Lua Home menu instead of staying in-game.
+                </div>
+              </div>
+            </label>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div>
+              <label className="block text-[11px] text-zinc-400 mb-1">
+                Disconnect Grace (sec)
+              </label>
+              <input
+                type="number"
+                min={5}
+                max={300}
+                value={draft.watchdog.disconnectTimeoutSecs}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    watchdog: {
+                      ...draft.watchdog,
+                      disconnectTimeoutSecs: Number(e.target.value),
+                    },
+                  })
+                }
+                className="obsidian-input w-full rounded-xl px-3 py-2 text-xs font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] text-zinc-400 mb-1">
+                Relaunch Cooldown (sec)
+              </label>
+              <input
+                type="number"
+                min={5}
+                max={300}
+                value={draft.watchdog.relaunchCooldownSecs}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    watchdog: {
+                      ...draft.watchdog,
+                      relaunchCooldownSecs: Number(e.target.value),
+                    },
+                  })
+                }
+                className="obsidian-input w-full rounded-xl px-3 py-2 text-xs font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] text-zinc-400 mb-1">
+                Max Retries (0 = Unlimited)
+              </label>
+              <input
+                type="number"
+                min={0}
+                max={100}
+                value={draft.watchdog.maxRetries}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    watchdog: {
+                      ...draft.watchdog,
+                      maxRetries: Number(e.target.value),
+                    },
+                  })
+                }
+                className="obsidian-input w-full rounded-xl px-3 py-2 text-xs font-mono"
+              />
+            </div>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+          <button
+            type="submit"
+            disabled={busy}
+            className="btn-primary rounded-xl px-5 py-2.5 text-xs font-semibold flex items-center gap-2"
+          >
+            <Save className="w-3.5 h-3.5" />
+            Save Settings
+          </button>
+
+          <button
+            type="button"
+            onClick={() => api.quitApplication()}
+            className="rounded-xl px-4 py-2.5 text-xs font-medium bg-rose-500/12 hover:bg-rose-500/20 text-rose-300 border border-rose-400/25 flex items-center gap-2 transition"
+          >
+            <Power className="w-3.5 h-3.5" />
+            Quit ObsidianRBX Completely
+          </button>
+        </div>
       </form>
 
       {/* Vault Cryptography Management */}

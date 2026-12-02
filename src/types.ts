@@ -186,6 +186,69 @@ export interface AppSettings {
   localApi: LocalApiConfig;
   updateChannel: string;
   skippedUpdateVersion: string | null;
+  minimizeToTray: boolean;
+  enableGlobalTileHotkey: boolean;
+  tileHotkey: string;
+  watchdog: WatchdogConfig;
+}
+
+export interface WatchdogConfig {
+  enabled: boolean;
+  relaunchOnCrash: boolean;
+  relaunchOnDisconnect: boolean;
+  relaunchOnHomeApp: boolean;
+  disconnectTimeoutSecs: number;
+  relaunchCooldownSecs: number;
+  maxRetries: number;
+}
+
+export interface WatchedSessionView {
+  accountId: string;
+  username: string;
+  browserTrackerId: string;
+  placeId: number | null;
+  jobId: string | null;
+  vipLink: string | null;
+  followUsername: string | null;
+  status: string;
+  paused: boolean;
+  retriesUsed: number;
+  maxRetries: number;
+  pid: number | null;
+  logFile: string | null;
+  lastEvent: string;
+  launchedAt: string;
+}
+
+export interface WatchdogLogEntry {
+  timestamp: string;
+  level: "info" | "warn" | "success" | "error" | string;
+  username: string;
+  message: string;
+}
+
+export interface WatchdogStatusSnapshot {
+  enabled: boolean;
+  sessions: WatchedSessionView[];
+  logs: WatchdogLogEntry[];
+}
+
+export interface LaunchSquad {
+  id: string;
+  name: string;
+  description: string;
+  accountIds: string[];
+  placeId: number | null;
+  jobId: string | null;
+  vipLink: string | null;
+  followUsername: string | null;
+  shuffleServer: boolean;
+  shuffleLowest: boolean;
+  autoTile: boolean;
+  tileColumns: number | null;
+  overrideFps: number | null;
+  enableWatchdog: boolean;
+  lastLaunched: string | null;
 }
 
 export interface UpdateCheckResult {
@@ -233,6 +296,7 @@ export interface LaunchOutcome {
 export type NavTab =
   | "dashboard"
   | "accounts"
+  | "squads"
   | "servers"
   | "instances"
   | "fastflags"

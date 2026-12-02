@@ -2,6 +2,7 @@ import React from "react";
 import {
   LayoutDashboard,
   Users,
+  Layers,
   Globe,
   MonitorPlay,
   Gauge,
@@ -19,7 +20,9 @@ interface Props {
   onSelectTab: (tab: NavTab) => void;
   appVersion: string;
   accountCount: number;
+  squadCount: number;
   runningCount: number;
+  watchdogEnabled: boolean;
   apiRunning: boolean;
   protection: SystemProtectionStatus | null;
   availableUpdate: UpdateCheckResult | null;
@@ -30,6 +33,7 @@ interface Props {
 const NAV_ITEMS: { id: NavTab; label: string; icon: React.FC<{ className?: string }> }[] = [
   { id: "dashboard", label: "Dashboard", icon: LayoutDashboard },
   { id: "accounts", label: "Accounts", icon: Users },
+  { id: "squads", label: "Launch Squads", icon: Layers },
   { id: "servers", label: "Server Browser", icon: Globe },
   { id: "instances", label: "Live Instances", icon: MonitorPlay },
   { id: "fastflags", label: "FastFlags & FPS", icon: Gauge },
@@ -42,7 +46,9 @@ export const Sidebar: React.FC<Props> = ({
   onSelectTab,
   appVersion,
   accountCount,
+  squadCount,
   runningCount,
+  watchdogEnabled,
   apiRunning,
   protection,
   availableUpdate,
@@ -76,6 +82,12 @@ export const Sidebar: React.FC<Props> = ({
             badge = (
               <span className="text-[11px] px-1.5 py-0.5 rounded-md bg-white/[0.07] text-zinc-300 font-mono">
                 {accountCount}
+              </span>
+            );
+          } else if (item.id === "squads" && squadCount > 0) {
+            badge = (
+              <span className="text-[11px] px-1.5 py-0.5 rounded-md bg-violet-500/20 text-violet-300 font-mono border border-violet-400/20">
+                {squadCount}
               </span>
             );
           } else if (item.id === "instances" && runningCount > 0) {
@@ -150,6 +162,18 @@ export const Sidebar: React.FC<Props> = ({
           ) : (
             <span className="inline-flex items-center gap-1 text-amber-400/80">
               <ShieldAlert className="w-3.5 h-3.5" /> Standby
+            </span>
+          )}
+        </div>
+        <div className="flex items-center justify-between text-xs">
+          <span className="text-zinc-400">Watchdog</span>
+          {watchdogEnabled ? (
+            <span className="inline-flex items-center gap-1 text-emerald-300 font-medium">
+              <ShieldCheck className="w-3.5 h-3.5" /> Armed
+            </span>
+          ) : (
+            <span className="inline-flex items-center gap-1 text-zinc-500">
+              <ShieldAlert className="w-3.5 h-3.5" /> Off
             </span>
           )}
         </div>

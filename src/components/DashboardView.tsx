@@ -11,10 +11,13 @@ import {
   UserPlus,
   RefreshCw,
   ArrowUpRight,
+  Layers,
+  ShieldCheck,
 } from "lucide-react";
 import type {
   AccountView,
   FavoriteGame,
+  LaunchSquad,
   NavTab,
   RecentGame,
   RunningInstance,
@@ -24,6 +27,7 @@ import { ArrowRightSvg, RobloxTileSvg, RobuxSvg } from "./ObsidianIcons";
 
 interface Props {
   accounts: AccountView[];
+  squads: LaunchSquad[];
   selectedIds: string[];
   instances: RunningInstance[];
   favorites: FavoriteGame[];
@@ -38,6 +42,7 @@ interface Props {
   onChangeVipLink: (v: string) => void;
   onChangeFollowUser: (v: string) => void;
   onQuickLaunch: (opts?: { shuffle?: boolean; lowest?: boolean; overridePlace?: number; overrideVip?: string }) => Promise<void>;
+  onLaunchSquad: (squad: LaunchSquad) => Promise<void>;
   onTileWindows: () => Promise<void>;
   onOpenAddModal: (tab?: "login" | "cookie" | "ram") => void;
   onNavigate: (tab: NavTab) => void;
@@ -47,6 +52,7 @@ interface Props {
 
 export const DashboardView: React.FC<Props> = ({
   accounts,
+  squads,
   selectedIds,
   instances,
   favorites,
@@ -61,6 +67,7 @@ export const DashboardView: React.FC<Props> = ({
   onChangeVipLink,
   onChangeFollowUser,
   onQuickLaunch,
+  onLaunchSquad,
   onTileWindows,
   onOpenAddModal,
   onNavigate,
@@ -293,6 +300,83 @@ export const DashboardView: React.FC<Props> = ({
             Join Lowest Server
           </button>
         </div>
+      </div>
+
+      {/* 1-Click Launch Squads Strip */}
+      <div className="glass-panel rounded-2xl p-5 space-y-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Layers className="w-4 h-4 text-violet-300" />
+            <h3 className="text-sm font-semibold text-white">1-Click Launch Squads</h3>
+            {squads.length > 0 && (
+              <span className="text-[11px] px-2 py-0.5 rounded-full bg-violet-500/15 text-violet-200 border border-violet-400/20 font-mono">
+                {squads.length}
+              </span>
+            )}
+          </div>
+          <button
+            onClick={() => onNavigate("squads")}
+            className="text-xs text-violet-300 hover:text-violet-200 inline-flex items-center gap-1"
+          >
+            {squads.length > 0 ? "Manage Squads" : "Create Squad"} <ArrowRightSvg className="w-3.5 h-3.5" />
+          </button>
+        </div>
+
+        {squads.length === 0 ? (
+          <div className="rounded-xl px-4 py-3 bg-white/[0.02] border border-white/[0.06] flex flex-wrap items-center justify-between gap-3">
+            <span className="text-xs text-zinc-400">
+              Save multi-account presets with game target, FPS override, auto-tile, and Watchdog in Launch Squads.
+            </span>
+            <button
+              onClick={() => onNavigate("squads")}
+              className="btn-secondary rounded-xl px-3 py-1.5 text-xs font-medium"
+            >
+              Open Squad Builder
+            </button>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
+            {squads.slice(0, 4).map((sq) => (
+              <div
+                key={sq.id}
+                className="glass-card rounded-xl p-3.5 flex flex-col justify-between gap-3"
+              >
+                <div className="space-y-1">
+                  <div className="text-xs font-semibold text-white truncate">{sq.name}</div>
+                  <div className="text-[11px] text-zinc-400 flex flex-wrap items-center gap-2">
+                    <span>{sq.accountIds.length} account(s)</span>
+                    {sq.placeId && <span className="font-mono text-zinc-500">#{sq.placeId}</span>}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                    {sq.autoTile && (
+                      <span className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded bg-sky-500/12 text-sky-300 border border-sky-400/20">
+                        <Grid2x2 className="w-2.5 h-2.5" /> Tile
+                      </span>
+                    )}
+                    {sq.enableWatchdog && (
+                      <span className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/12 text-emerald-300 border border-emerald-400/20">
+                        <ShieldCheck className="w-2.5 h-2.5" /> Watchdog
+                      </span>
+                    )}
+                    {sq.overrideFps && (
+                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-white/[0.05] text-zinc-300 font-mono">
+                        {sq.overrideFps} FPS
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <button
+                  onClick={() => onLaunchSquad(sq)}
+                  disabled={launching}
+                  className="btn-primary w-full rounded-lg py-1.5 text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-45"
+                >
+                  <Play className="w-3 h-3 fill-current" />
+                  Launch Squad
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
 
       {/* Favorites & Recents */}

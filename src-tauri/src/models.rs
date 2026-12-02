@@ -329,10 +329,22 @@ pub struct AppSettings {
     pub update_channel: String,
     #[serde(default)]
     pub skipped_update_version: Option<String>,
+    #[serde(default = "default_true")]
+    pub minimize_to_tray: bool,
+    #[serde(default = "default_true")]
+    pub enable_global_tile_hotkey: bool,
+    #[serde(default = "default_tile_hotkey")]
+    pub tile_hotkey: String,
+    #[serde(default)]
+    pub watchdog: WatchdogConfig,
 }
 
 fn default_update_channel() -> String {
     "stable".to_string()
+}
+
+fn default_tile_hotkey() -> String {
+    "Ctrl+Shift+T".to_string()
 }
 
 impl Default for AppSettings {
@@ -357,8 +369,117 @@ impl Default for AppSettings {
             local_api: LocalApiConfig::default(),
             update_channel: "stable".to_string(),
             skipped_update_version: None,
+            minimize_to_tray: true,
+            enable_global_tile_hotkey: true,
+            tile_hotkey: default_tile_hotkey(),
+            watchdog: WatchdogConfig::default(),
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WatchdogConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub relaunch_on_crash: bool,
+    #[serde(default = "default_true")]
+    pub relaunch_on_disconnect: bool,
+    #[serde(default)]
+    pub relaunch_on_home_app: bool,
+    #[serde(default = "default_disconnect_timeout")]
+    pub disconnect_timeout_secs: u64,
+    #[serde(default = "default_relaunch_cooldown")]
+    pub relaunch_cooldown_secs: u64,
+    #[serde(default = "default_max_retries")]
+    pub max_retries: u32,
+}
+
+fn default_disconnect_timeout() -> u64 {
+    25
+}
+fn default_relaunch_cooldown() -> u64 {
+    12
+}
+fn default_max_retries() -> u32 {
+    5
+}
+
+impl Default for WatchdogConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            relaunch_on_crash: true,
+            relaunch_on_disconnect: true,
+            relaunch_on_home_app: false,
+            disconnect_timeout_secs: default_disconnect_timeout(),
+            relaunch_cooldown_secs: default_relaunch_cooldown(),
+            max_retries: default_max_retries(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WatchedSessionView {
+    pub account_id: String,
+    pub username: String,
+    pub browser_tracker_id: String,
+    pub place_id: Option<i64>,
+    pub job_id: Option<String>,
+    pub vip_link: Option<String>,
+    pub follow_username: Option<String>,
+    pub status: String, // "Starting" | "Connected" | "Disconnected" | "Crashed" | "Relaunching" | "Paused" | "MaxRetries"
+    pub paused: bool,
+    pub retries_used: u32,
+    pub max_retries: u32,
+    pub pid: Option<u32>,
+    pub log_file: Option<String>,
+    pub last_event: String,
+    pub launched_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WatchdogLogEntry {
+    pub timestamp: String,
+    pub level: String, // "info" | "warn" | "success" | "error"
+    pub username: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WatchdogStatusSnapshot {
+    pub enabled: bool,
+    pub sessions: Vec<WatchedSessionView>,
+    pub logs: Vec<WatchdogLogEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LaunchSquad {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub account_ids: Vec<String>,
+    pub place_id: Option<i64>,
+    pub job_id: Option<String>,
+    pub vip_link: Option<String>,
+    pub follow_username: Option<String>,
+    #[serde(default)]
+    pub shuffle_server: bool,
+    #[serde(default)]
+    pub shuffle_lowest: bool,
+    #[serde(default = "default_true")]
+    pub auto_tile: bool,
+    pub tile_columns: Option<u32>,
+    pub override_fps: Option<u32>,
+    #[serde(default = "default_true")]
+    pub enable_watchdog: bool,
+    pub last_launched: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1,11 +1,13 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { getVersion } from "@tauri-apps/api/app";
+import { listen } from "@tauri-apps/api/event";
 import { CheckCircle2, AlertCircle, Info, X } from "lucide-react";
 import { api } from "./api";
 import type {
   AccountView,
   AppSettings,
   FavoriteGame,
+  LaunchSquad,
   LocalApiStatus,
   NavTab,
   RecentGame,
@@ -15,11 +17,13 @@ import type {
   UpdateCheckResult,
   VaultMode,
   VaultStatus,
+  WatchdogStatusSnapshot,
 } from "./types";
 import { LockScreen } from "./components/LockScreen";
 import { Sidebar } from "./components/Sidebar";
 import { DashboardView } from "./components/DashboardView";
 import { AccountsView } from "./components/AccountsView";
+import { SquadsView } from "./components/SquadsView";
 import { AccountInspector } from "./components/AccountInspector";
 import { AddAccountModal } from "./components/AddAccountModal";
 import { ServerBrowserView } from "./components/ServerBrowserView";
@@ -31,15 +35,17 @@ import { UpdateModal } from "./components/UpdateModal";
 
 export default function App() {
   const [vaultStatus, setVaultStatus] = useState<VaultStatus | null>(null);
-  const [appVersion, setAppVersion] = useState("1.0.1");
+  const [appVersion, setAppVersion] = useState("1.1.0");
   const [booting, setBooting] = useState(true);
   const [activeTab, setActiveTab] = useState<NavTab>("dashboard");
 
   const [accounts, setAccounts] = useState<AccountView[]>([]);
+  const [squads, setSquads] = useState<LaunchSquad[]>([]);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [inspectingAccount, setInspectingAccount] = useState<AccountView | null>(null);
 
   const [instances, setInstances] = useState<RunningInstance[]>([]);
+  const [watchdog, setWatchdog] = useState<WatchdogStatusSnapshot | null>(null);
   const [protection, setProtection] = useState<SystemProtectionStatus | null>(null);
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [apiStatus, setApiStatus] = useState<LocalApiStatus | null>(null);
@@ -70,9 +76,11 @@ export default function App() {
   );
 
   const loadWorkspaceData = useCallback(async () => {
-    const [accs, insts, prot, cfg, favs, recs, apiStat] = await Promise.all([
+    const [accs, sqs, insts, wd, prot, cfg, favs, recs, apiStat] = await Promise.all([
       api.listAccounts(),
+      api.listSquads(),
       api.listRunningInstances(),
+      api.getWatchdogStatus(),
       api.getProtectionStatus(),
       api.getSettings(),
       api.listFavorites(),
@@ -80,7 +88,9 @@ export default function App() {
       api.getLocalApiStatus(),
     ]);
     setAccounts(accs);
+    setSquads(sqs);
     setInstances(insts);
+    setWatchdog(wd);
     setProtection(prot);
     setSettings(cfg);
     setFavorites(favs);
@@ -101,7 +111,7 @@ export default function App() {
         const [vs, cfg, ver] = await Promise.all([
           api.getVaultStatus(),
           api.getSettings(),
-          getVersion().catch(() => "1.0.1"),
+          getVersion().catch(() => "1.1.0"),
         ]);
         setAppVersion(ver);
         setVaultStatus(vs);
@@ -146,11 +156,12 @@ export default function App() {
     }
   }, [pushToast]);
 
-  // Live polling for Roblox instances (every 4s) and presence (per settings)
+  // Live polling for Roblox instances & Watchdog (every 4s) and presence (per settings)
   useEffect(() => {
     if (!vaultStatus?.unlocked) return;
     const instTimer = window.setInterval(() => {
       api.listRunningInstances().then(setInstances).catch(() => {});
+      api.getWatchdogStatus().then(setWatchdog).catch(() => {});
     }, 4000);
 
     const pollMs = Math.max(10, settings?.presencePollSecs ?? 30) * 1000;
@@ -163,6 +174,37 @@ export default function App() {
       window.clearInterval(presTimer);
     };
   }, [vaultStatus?.unlocked, settings?.presencePollSecs]);
+
+  // Listen for instant sync events emitted by the native System Tray menu
+  useEffect(() => {
+    let unlistenLock: (() => void) | null = null;
+    let unlistenSettings: (() => void) | null = null;
+    listen("obsidian://vault-locked", async () => {
+      const st = await api.getVaultStatus().catch(() => null);
+      if (st) setVaultStatus(st);
+      setAccounts([]);
+      setSquads([]);
+      setWatchdog(null);
+      setSelectedIds([]);
+      setInspectingAccount(null);
+    }).then((fn) => {
+      unlistenLock = fn;
+    });
+    listen<boolean>("obsidian://settings-changed", async (ev) => {
+      api.getSettings().then(setSettings).catch(() => {});
+      api.getWatchdogStatus().then(setWatchdog).catch(() => {});
+      pushToast(
+        "info",
+        ev.payload ? "Watchdog Armed (Tray)" : "Watchdog Paused (Tray)"
+      );
+    }).then((fn) => {
+      unlistenSettings = fn;
+    });
+    return () => {
+      unlistenLock?.();
+      unlistenSettings?.();
+    };
+  }, [pushToast]);
 
   // Idle auto-lock timer
   useEffect(() => {
@@ -206,9 +248,64 @@ export default function App() {
     const st = await api.lockVault();
     setVaultStatus(st);
     setAccounts([]);
+    setSquads([]);
+    setWatchdog(null);
     setSelectedIds([]);
     setInspectingAccount(null);
     pushToast("info", "Vault Locked", "Decrypted cookies zeroized from memory.");
+  };
+
+  const handleOpenBrowser = async (account: AccountView) => {
+    try {
+      await api.openAccountBrowser(account.id);
+      pushToast(
+        "info",
+        `Opened Browser for ${account.alias || account.username}`,
+        "Isolated incognito WebView2 pre-authenticated with this account."
+      );
+    } catch (err) {
+      pushToast("error", "Could not open account browser", String(err));
+    }
+  };
+
+  const handleLaunchSquad = async (squad: LaunchSquad) => {
+    setLaunching(true);
+    try {
+      const outcomes = await api.launchSquad(squad.id);
+      const okCount = outcomes.filter((o) => o.success).length;
+      const failList = outcomes.filter((o) => !o.success);
+      if (okCount > 0) {
+        pushToast(
+          "success",
+          `Squad "${squad.name}" Launched (${okCount}/${outcomes.length})`,
+          squad.autoTile
+            ? "Auto-tile will arrange windows once clients appear."
+            : outcomes
+                .filter((o) => o.success)
+                .map((o) => o.username)
+                .slice(0, 3)
+                .join(", ")
+        );
+      }
+      if (failList.length > 0) {
+        pushToast(
+          "error",
+          `${failList.length} squad member(s) failed`,
+          failList.map((f) => `${f.username}: ${f.message}`).slice(0, 2).join(" | ")
+        );
+      }
+      api.listSquads().then(setSquads).catch(() => {});
+      api.listRecents().then(setRecents).catch(() => {});
+      api.getWatchdogStatus().then(setWatchdog).catch(() => {});
+      window.setTimeout(() => {
+        api.listRunningInstances().then(setInstances).catch(() => {});
+        api.getWatchdogStatus().then(setWatchdog).catch(() => {});
+      }, 2500);
+    } catch (err) {
+      pushToast("error", "Squad Launch Error", String(err));
+    } finally {
+      setLaunching(false);
+    }
   };
 
   const handleLaunch = async (opts?: {
@@ -288,8 +385,10 @@ export default function App() {
         api.updateSettings(nextCfg).then(setSettings).catch(() => {});
       }
       api.listRecents().then(setRecents).catch(() => {});
+      api.getWatchdogStatus().then(setWatchdog).catch(() => {});
       window.setTimeout(() => {
         api.listRunningInstances().then(setInstances).catch(() => {});
+        api.getWatchdogStatus().then(setWatchdog).catch(() => {});
       }, 2500);
     } catch (err) {
       pushToast("error", "Launch Error", String(err));
@@ -352,7 +451,9 @@ export default function App() {
         onSelectTab={setActiveTab}
         appVersion={appVersion}
         accountCount={accounts.length}
+        squadCount={squads.length}
         runningCount={instances.length}
+        watchdogEnabled={watchdog?.enabled ?? settings?.watchdog.enabled ?? false}
         apiRunning={apiStatus?.running ?? false}
         protection={protection}
         availableUpdate={updateCheck}
@@ -365,6 +466,7 @@ export default function App() {
           {activeTab === "dashboard" && (
             <DashboardView
               accounts={accounts}
+              squads={squads}
               selectedIds={selectedIds}
               instances={instances}
               favorites={favorites}
@@ -379,6 +481,7 @@ export default function App() {
               onChangeVipLink={setVipLink}
               onChangeFollowUser={setFollowUser}
               onQuickLaunch={handleLaunch}
+              onLaunchSquad={handleLaunchSquad}
               onTileWindows={async () => {
                 const n = await api.tileInstances(undefined, 6);
                 pushToast("success", "Windows Tiled", `Arranged ${n} active Roblox client(s).`);
@@ -390,6 +493,7 @@ export default function App() {
                 setAccounts(updated);
                 const inst = await api.listRunningInstances();
                 setInstances(inst);
+                setWatchdog(await api.getWatchdogStatus());
                 pushToast("success", "Live Data Refreshed");
               }}
               launching={launching}
@@ -408,6 +512,7 @@ export default function App() {
               }
               onSelectAll={setSelectedIds}
               onInspect={setInspectingAccount}
+              onOpenBrowser={handleOpenBrowser}
               onLaunchSelected={(ids) => handleLaunch({ ids })}
               onRefreshHealth={async (ids) => {
                 const updated = await api.refreshAccountsHealth(ids);
@@ -423,6 +528,17 @@ export default function App() {
               }}
               onOpenAddModal={(tab) => setAddModalTab(tab)}
               launching={launching}
+            />
+          )}
+
+          {activeTab === "squads" && (
+            <SquadsView
+              squads={squads}
+              accounts={accounts}
+              onSquadsChanged={setSquads}
+              onLaunchSquad={handleLaunchSquad}
+              launching={launching}
+              onToast={pushToast}
             />
           )}
 
@@ -443,9 +559,15 @@ export default function App() {
           {activeTab === "instances" && (
             <InstancesView
               instances={instances}
+              watchdog={watchdog}
+              tileHotkey={
+                settings?.enableGlobalTileHotkey ? settings.tileHotkey : "Disabled"
+              }
               onRefresh={async () => {
                 setInstances(await api.listRunningInstances());
+                setWatchdog(await api.getWatchdogStatus());
               }}
+              onWatchdogUpdated={setWatchdog}
               onToast={pushToast}
             />
           )}
@@ -467,6 +589,7 @@ export default function App() {
                 const saved = await api.updateSettings(next);
                 setSettings(saved);
                 setProtection(await api.getProtectionStatus());
+                setWatchdog(await api.getWatchdogStatus());
               }}
               onVaultStatusChanged={setVaultStatus}
               onOpenRamImporter={() => setAddModalTab("ram")}

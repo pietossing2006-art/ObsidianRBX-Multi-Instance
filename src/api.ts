@@ -9,6 +9,7 @@ import type {
   ImportResult,
   LaunchOutcome,
   LaunchRequest,
+  LaunchSquad,
   LocalApiConfig,
   LocalApiStatus,
   RecentGame,
@@ -19,6 +20,7 @@ import type {
   UpdateCheckResult,
   VaultMode,
   VaultStatus,
+  WatchdogStatusSnapshot,
 } from "./types";
 
 export const api = {
@@ -62,11 +64,16 @@ export const api = {
   importLegacyRamVault: (path: string, password: string | null) =>
     invoke<ImportResult>("import_legacy_ram_vault", { path, password }),
 
-  // Native WebView2 Login
+  // Native WebView2 Login & Isolated Account Browser
   openRobloxLogin: () => invoke<void>("open_roblox_login"),
   captureRobloxLogin: (group?: string) =>
     invoke<AccountView | null>("capture_roblox_login", { group: group || null }),
   closeRobloxLogin: () => invoke<void>("close_roblox_login"),
+  openAccountBrowser: (accountId: string, targetUrl?: string) =>
+    invoke<void>("open_account_browser", {
+      accountId,
+      targetUrl: targetUrl || null,
+    }),
 
   // Presence & Health
   refreshAccountsHealth: (accountIds?: string[]) =>
@@ -161,4 +168,23 @@ export const api = {
     assetKind: string;
     expectedSha256: string | null;
   }) => invoke<string>("download_and_install_update", params),
+
+  // Launch Squads
+  listSquads: () => invoke<LaunchSquad[]>("list_squads"),
+  saveSquad: (squad: LaunchSquad) => invoke<LaunchSquad[]>("save_squad", { squad }),
+  deleteSquad: (id: string) => invoke<LaunchSquad[]>("delete_squad", { id }),
+  launchSquad: (id: string) => invoke<LaunchOutcome[]>("launch_squad", { id }),
+
+  // Crash & Disconnect Watchdog
+  getWatchdogStatus: () => invoke<WatchdogStatusSnapshot>("get_watchdog_status"),
+  setWatchdogSessionPaused: (accountId: string, paused: boolean) =>
+    invoke<WatchdogStatusSnapshot>("set_watchdog_session_paused", { accountId, paused }),
+  unwatchSession: (accountId: string) =>
+    invoke<WatchdogStatusSnapshot>("unwatch_session", { accountId }),
+  clearWatchdogSessions: () => invoke<WatchdogStatusSnapshot>("clear_watchdog_sessions"),
+  forceRejoinSession: (accountId: string) =>
+    invoke<LaunchOutcome[]>("force_rejoin_session", { accountId }),
+
+  // Application lifecycle
+  quitApplication: () => invoke<void>("quit_application"),
 };

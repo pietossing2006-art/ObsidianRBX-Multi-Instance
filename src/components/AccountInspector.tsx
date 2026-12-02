@@ -12,6 +12,7 @@ import {
   Trash2,
   UserPlus,
   Ban,
+  Globe,
 } from "lucide-react";
 import { api } from "../api";
 import type { AccountView } from "../types";
@@ -145,6 +146,40 @@ export const AccountInspector: React.FC<Props> = ({
 
         {/* Scrollable Body */}
         <div className="flex-1 overflow-y-auto p-5 space-y-6">
+          {/* 1-Click Isolated Signed-In Browser Bar */}
+          <div className="rounded-2xl p-3.5 bg-sky-500/[0.07] border border-sky-400/20 space-y-2.5">
+            <div className="text-[11px] font-semibold uppercase tracking-wider text-sky-300 flex items-center gap-1.5">
+              <Globe className="w-3.5 h-3.5" />
+              Open Signed-In Isolated Browser (WebView2)
+            </div>
+            <div className="grid grid-cols-3 gap-1.5">
+              {[
+                { label: "Home", url: "https://www.roblox.com/home" },
+                { label: "Profile", url: `https://www.roblox.com/users/${account.userId}/profile` },
+                { label: "Trades", url: "https://www.roblox.com/trades" },
+                { label: "Transactions", url: "https://www.roblox.com/transactions" },
+                { label: "Groups", url: "https://www.roblox.com/my/groups" },
+                { label: "Catalog", url: "https://www.roblox.com/catalog" },
+              ].map((dest) => (
+                <button
+                  key={dest.label}
+                  type="button"
+                  onClick={() =>
+                    api
+                      .openAccountBrowser(account.id, dest.url)
+                      .then(() =>
+                        onToast("info", `Opened ${dest.label}`, `Signed in as @${account.username}`)
+                      )
+                      .catch((e) => onToast("error", "Browser failed", String(e)))
+                  }
+                  className="btn-secondary rounded-lg py-1.5 px-2 text-[11px] font-medium hover:text-white"
+                >
+                  {dest.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
           {/* Metadata Form */}
           <form onSubmit={handleSaveMeta} className="space-y-3.5">
             <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
