@@ -1,0 +1,248 @@
+export type VaultMode = "dpapi" | "password";
+
+export interface VaultStatus {
+  exists: boolean;
+  unlocked: boolean;
+  mode: VaultMode | null;
+  accountCount: number;
+  vaultPath: string;
+  ramDetectedPath: string | null;
+}
+
+export interface WindowGeometry {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface UserPresence {
+  userId: number;
+  presenceType: number; // 0=Offline, 1=Online, 2=InGame, 3=InStudio
+  lastLocation: string | null;
+  placeId: number | null;
+  rootPlaceId: number | null;
+  gameId: string | null;
+  universeId: number | null;
+  lastOnline: string | null;
+}
+
+export interface AccountView {
+  id: string;
+  userId: number;
+  username: string;
+  displayName: string | null;
+  alias: string;
+  description: string;
+  group: string;
+  tags: string[];
+  browserTrackerId: string;
+  valid: boolean;
+  hasCookie: boolean;
+  robux: number | null;
+  avatarUrl: string | null;
+  region: string | null;
+  lastUse: string | null;
+  createdAt: string;
+  fields: Record<string, string>;
+  maxFps: number | null;
+  windowRect: WindowGeometry | null;
+  presence: UserPresence | null;
+}
+
+export interface ImportResult {
+  imported: number;
+  updated: number;
+  skipped: number;
+  sourceFormat: string;
+}
+
+export interface BulkImportReport {
+  added: number;
+  failed: number;
+  errors: string[];
+}
+
+export interface FavoriteGame {
+  placeId: number;
+  universeId: number | null;
+  name: string;
+  iconUrl: string | null;
+  privateServer: string | null;
+  addedAt: string;
+}
+
+export interface RecentGame {
+  placeId: number;
+  name: string;
+  iconUrl: string | null;
+  lastPlayed: string;
+}
+
+export interface ServerEntry {
+  id: string;
+  maxPlayers: number;
+  playing: number;
+  fps: number | null;
+  ping: number | null;
+  playerTokens: string[];
+  region: string | null;
+  ip: string | null;
+  measuredPingMs: number | null;
+  isVip: boolean;
+  vipName: string | null;
+  accessCode: string | null;
+}
+
+export interface ServerPageResponse {
+  placeId: number;
+  gameName: string | null;
+  gameIcon: string | null;
+  nextPageCursor: string | null;
+  previousPageCursor: string | null;
+  servers: ServerEntry[];
+}
+
+export interface ServerRegionResult {
+  jobId: string;
+  ip: string | null;
+  region: string;
+  pingMs: number | null;
+}
+
+export interface GameSearchItem {
+  placeId: number;
+  universeId: number | null;
+  name: string;
+  creatorName: string | null;
+  playerCount: number | null;
+  iconUrl: string | null;
+}
+
+export interface RunningInstance {
+  pid: number;
+  hwnd: number;
+  windowTitle: string;
+  memoryMb: number;
+  trackerId: string | null;
+  accountId: string | null;
+  username: string | null;
+  rect: WindowGeometry | null;
+  commandLinePresent: boolean;
+}
+
+export interface SystemProtectionStatus {
+  multiRobloxActive: boolean;
+  multiRobloxError: string | null;
+  cookieLock773Active: boolean;
+  cookieLock773Path: string | null;
+  cookieLock773Error: string | null;
+  robloxVersionDir: string | null;
+}
+
+export interface FastFlagsState {
+  robloxVersionDir: string | null;
+  settingsFilePath: string | null;
+  unlockFps: boolean;
+  maxFps: number;
+  customFlagsJson: string;
+  currentFileJson: string | null;
+}
+
+export interface LocalApiConfig {
+  enabled: boolean;
+  port: number;
+  tokenSha256: string | null;
+  tokenPrefix: string | null;
+  allowGetAccounts: boolean;
+  allowLaunchAccount: boolean;
+  allowAccountEditing: boolean;
+  allowGetCookie: boolean;
+}
+
+export interface LocalApiStatus {
+  running: boolean;
+  bindAddress: string;
+  config: LocalApiConfig;
+}
+
+export interface AppSettings {
+  multiRoblox: boolean;
+  cookieLock773: boolean;
+  autoCloseLastProcess: boolean;
+  rememberWindowPositions: boolean;
+  launchDelayMs: number;
+  presencePollSecs: number;
+  autoLockMinutes: number;
+  unlockFps: boolean;
+  maxFps: number;
+  customFastFlags: string;
+  savedPlaceId: string;
+  savedJobId: string;
+  savedFollowUser: string;
+  shuffleJoin: boolean;
+  shuffleLowest: boolean;
+  shufflePageCount: number;
+  localApi: LocalApiConfig;
+  autoCheckUpdates: boolean;
+  updateSource: string;
+  updateChannel: string;
+}
+
+export interface UpdateCheckResult {
+  currentVersion: string;
+  latestVersion: string | null;
+  updateAvailable: boolean;
+  status: "not_configured" | "up_to_date" | "update_available" | "error" | string;
+  releaseName: string | null;
+  releaseNotes: string | null;
+  publishedAt: string | null;
+  downloadUrl: string | null;
+  assetName: string | null;
+  assetKind: string | null;
+  assetSize: number | null;
+  expectedSha256: string | null;
+  releasePageUrl: string | null;
+  message: string | null;
+}
+
+export interface UpdateProgressEvent {
+  phase: string;
+  percent: number;
+  downloadedBytes: number;
+  totalBytes: number;
+  message: string;
+}
+
+export interface LaunchRequest {
+  accountIds: string[];
+  placeId: number | null;
+  jobId: string | null;
+  vipLink: string | null;
+  followUsername: string | null;
+  shuffleServer: boolean;
+  shuffleLowest: boolean;
+}
+
+export interface LaunchOutcome {
+  accountId: string;
+  username: string;
+  success: boolean;
+  message: string;
+}
+
+export type NavTab =
+  | "dashboard"
+  | "accounts"
+  | "servers"
+  | "instances"
+  | "fastflags"
+  | "api"
+  | "settings";
+
+export interface ToastMessage {
+  id: string;
+  kind: "success" | "error" | "info";
+  title: string;
+  detail?: string;
+}

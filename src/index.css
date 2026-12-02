@@ -1,0 +1,104 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    color-scheme: dark;
+  }
+
+  body {
+    font-family: "Inter", "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+    background:
+      radial-gradient(ellipse 80% 50% at 50% -15%, rgba(124, 58, 237, 0.16), transparent 70%),
+      radial-gradient(ellipse 60% 40% at 100% 100%, rgba(14, 165, 233, 0.08), transparent 65%),
+      #09090d;
+    color: #f4f4f8;
+  }
+}
+
+/* Obsidian Glass Surfaces */
+.glass-panel {
+  background: linear-gradient(180deg, rgba(22, 22, 32, 0.86) 0%, rgba(15, 15, 23, 0.88) 100%);
+  border: 1px solid rgba(255, 255, 255, 0.075);
+  box-shadow:
+    0 1px 0 0 rgba(255, 255, 255, 0.04) inset,
+    0 12px 32px -12px rgba(0, 0, 0, 0.65);
+  backdrop-filter: blur(18px);
+}
+
+.glass-card {
+  background: linear-gradient(180deg, rgba(26, 26, 38, 0.72) 0%, rgba(17, 17, 26, 0.82) 100%);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  transition: border-color 180ms ease, transform 180ms ease, box-shadow 180ms ease, background 180ms ease;
+}
+
+.glass-card:hover {
+  border-color: rgba(139, 92, 246, 0.35);
+  box-shadow: 0 8px 28px -10px rgba(124, 58, 237, 0.28);
+}
+
+.glass-card-selected {
+  background: linear-gradient(180deg, rgba(124, 58, 237, 0.16) 0%, rgba(22, 20, 38, 0.92) 100%);
+  border-color: rgba(167, 139, 250, 0.65);
+  box-shadow: 0 0 0 1px rgba(167, 139, 250, 0.22), 0 12px 30px -10px rgba(124, 58, 237, 0.38);
+}
+
+.obsidian-input {
+  background: rgba(11, 11, 17, 0.85);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  color: #f4f4f8;
+  transition: border-color 150ms ease, box-shadow 150ms ease;
+}
+
+.obsidian-input:focus {
+  outline: none;
+  border-color: rgba(139, 92, 246, 0.7);
+  box-shadow: 0 0 0 3px rgba(139, 92, 246, 0.16);
+}
+
+.btn-primary {
+  background: linear-gradient(135deg, #7c3aed 0%, #6366f1 100%);
+  color: white;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 6px 20px -6px rgba(124, 58, 237, 0.65);
+  transition: filter 150ms ease, transform 120ms ease, box-shadow 150ms ease;
+}
+
+.btn-primary:hover:not(:disabled) {
+  filter: brightness(1.1);
+  box-shadow: 0 8px 24px -6px rgba(139, 92, 246, 0.8);
+}
+
+.btn-primary:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.btn-secondary {
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  color: #e4e4ec;
+  transition: background 150ms ease, border-color 150ms ease;
+}
+
+.btn-secondary:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.09);
+  border-color: rgba(255, 255, 255, 0.16);
+}
+
+/* Crisp Obsidian Scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.12);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(167, 139, 250, 0.35);
+}

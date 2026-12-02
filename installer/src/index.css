@@ -1,0 +1,67 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    color-scheme: dark;
+  }
+
+  body {
+    font-family: "Inter", "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+    background: #07070c;
+    color: #f4f4f8;
+    margin: 0;
+  }
+}
+
+.setup-shell {
+  background:
+    radial-gradient(ellipse 90% 60% at 15% 0%, rgba(124, 58, 237, 0.22), transparent 62%),
+    radial-gradient(ellipse 70% 50% at 95% 100%, rgba(14, 165, 233, 0.14), transparent 60%),
+    linear-gradient(160deg, #0a0a12 0%, #07070c 100%);
+  border: 1px solid rgba(167, 139, 250, 0.2);
+}
+
+.glass-box {
+  background: linear-gradient(180deg, rgba(24, 24, 36, 0.78) 0%, rgba(14, 14, 22, 0.85) 100%);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.05) inset;
+}
+
+.btn-crystal {
+  background: linear-gradient(135deg, #7c3aed 0%, #6366f1 55%, #0ea5e9 100%);
+  background-size: 160% 160%;
+  background-position: 0% 50%;
+  color: white;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  box-shadow: 0 10px 28px -8px rgba(124, 58, 237, 0.75);
+  transition: background-position 260ms ease, transform 120ms ease, box-shadow 200ms ease;
+}
+
+.btn-crystal:hover:not(:disabled) {
+  background-position: 100% 50%;
+  box-shadow: 0 12px 32px -6px rgba(99, 102, 241, 0.85);
+}
+
+.btn-crystal:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.btn-ghost {
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  color: #e4e4ec;
+  transition: background 150ms ease, border-color 150ms ease;
+}
+
+.btn-ghost:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.09);
+  border-color: rgba(255, 255, 255, 0.18);
+}
+
+.log-scroll::-webkit-scrollbar {
+  width: 5px;
+}
+.log-scroll::-webkit-scrollbar-thumb {
+  background: rgba(167, 139, 250, 0.3);
+  border-radius: 999px;
+}

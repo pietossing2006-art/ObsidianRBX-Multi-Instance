@@ -1,0 +1,622 @@
+use crate::crypto::{
+    decrypt_legacy_ram_accounts, decrypt_vault, encrypt_vault, inspect_vault_mode,
+};
+use crate::models::{
+    Account, AccountView, AppSettings, FavoriteGame, ImportResult, RecentGame, VaultMode,
+    VaultPayload, VaultStatus, WindowGeometry,
+};
+use anyhow::{anyhow, bail, Context, Result};
+use chrono::Utc;
+use directories::ProjectDirs;
+use rand::Rng;
+use std::fs;
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+pub struct VaultManager {
+    data_dir: PathBuf,
+    vault_path: PathBuf,
+    settings_path: PathBuf,
+    favorites_path: PathBuf,
+    recents_path: PathBuf,
+    backups_dir: PathBuf,
+    unlocked: bool,
+    mode: Option<VaultMode>,
+    master_password: Option<Zeroizing<String>>,
+    accounts: Vec<Account>,
+    settings: AppSettings,
+    favorites: Vec<FavoriteGame>,
+    recents: Vec<RecentGame>,
+}
+
+impl VaultManager {
+    pub fn new() -> Result<Self> {
+        let data_dir = if let Some(proj) = ProjectDirs::from("com", "ObsidianRBX", "ObsidianRBX") {
+            proj.data_dir().to_path_buf()
+        } else {
+            PathBuf::from("ObsidianRBXData")
+        };
+        let backups_dir = data_dir.join("backups");
+        fs::create_dir_all(&backups_dir).context("Failed to create ObsidianRBX data directory")?;
+
+        let vault_path = data_dir.join("vault.orb");
+        let settings_path = data_dir.join("settings.json");
+        let favorites_path = data_dir.join("favorites.json");
+        let recents_path = data_dir.join("recents.json");
+
+        let settings: AppSettings = fs::read_to_string(&settings_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+
+        let favorites: Vec<FavoriteGame> = fs::read_to_string(&favorites_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+
+        let recents: Vec<RecentGame> = fs::read_to_string(&recents_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+
+        let mut mgr = Self {
+            data_dir,
+            vault_path,
+            settings_path,
+            favorites_path,
+            recents_path,
+            backups_dir,
+            unlocked: false,
+            mode: None,
+            master_password: None,
+            accounts: Vec::new(),
+            settings,
+            favorites,
+            recents,
+        };
+
+        // If a DPAPI vault already exists, auto-unlock seamlessly for the current Windows user
+        if mgr.vault_path.exists() {
+            if let Ok(bytes) = fs::read(&mgr.vault_path) {
+                if let Ok(detected_mode) = inspect_vault_mode(&bytes) {
+                    mgr.mode = Some(detected_mode.clone());
+                    if detected_mode == VaultMode::Dpapi {
+                        let _ = mgr.unlock(None);
+                    }
+                }
+            }
+        }
+
+        Ok(mgr)
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub fn detect_legacy_ram_path() -> Option<String> {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Some(user_dirs) = directories::UserDirs::new() {
+            if let Some(desktop) = user_dirs.desktop_dir() {
+                candidates.push(desktop.join("RAM").join("AccountData.json"));
+                candidates.push(
+                    desktop
+                        .join("Roblox Account Manager")
+                        .join("AccountData.json"),
+                );
+            }
+        }
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+            candidates.push(
+                PathBuf::from(local_app)
+                    .join("Roblox Account Manager")
+                    .join("AccountData.json"),
+            );
+        }
+        for c in candidates {
+            if c.exists() {
+                return Some(c.to_string_lossy().to_string());
+            }
+        }
+        None
+    }
+
+    pub fn status(&self) -> VaultStatus {
+        let exists = self.vault_path.exists();
+        let mode = if self.mode.is_some() {
+            self.mode.clone()
+        } else if exists {
+            fs::read(&self.vault_path)
+                .ok()
+                .and_then(|b| inspect_vault_mode(&b).ok())
+        } else {
+            None
+        };
+
+        VaultStatus {
+            exists,
+            unlocked: self.unlocked,
+            mode,
+            account_count: self.accounts.len(),
+            vault_path: self.vault_path.to_string_lossy().to_string(),
+            ram_detected_path: Self::detect_legacy_ram_path(),
+        }
+    }
+
+    pub fn init_vault(&mut self, mode: VaultMode, password: Option<String>) -> Result<VaultStatus> {
+        if mode == VaultMode::Password {
+            let pw = password.as_deref().unwrap_or("");
+            if pw.len() < 4 {
+                bail!("Master password must be at least 4 characters long");
+            }
+        }
+        self.mode = Some(mode);
+        self.master_password = password.map(Zeroizing::new);
+        self.accounts.clear();
+        self.unlocked = true;
+        self.save_vault()?;
+        Ok(self.status())
+    }
+
+    pub fn unlock(&mut self, password: Option<String>) -> Result<VaultStatus> {
+        if !self.vault_path.exists() {
+            bail!("Vault does not exist yet — please initialize it first");
+        }
+        let bytes = fs::read(&self.vault_path).context("Failed to read ObsidianRBX vault file")?;
+        let (mode, plain) = decrypt_vault(&bytes, password.as_deref())?;
+        let payload: VaultPayload =
+            serde_json::from_slice(&plain).context("Failed to parse decrypted vault JSON")?;
+
+        self.mode = Some(mode.clone());
+        self.master_password = if mode == VaultMode::Password {
+            password.map(Zeroizing::new)
+        } else {
+            None
+        };
+        self.accounts = payload.accounts;
+        self.unlocked = true;
+        Ok(self.status())
+    }
+
+    pub fn lock(&mut self) -> VaultStatus {
+        for acc in &mut self.accounts {
+            acc.security_token.clear();
+        }
+        self.accounts.clear();
+        self.master_password = None;
+        self.unlocked = false;
+        self.status()
+    }
+
+    pub fn change_encryption(
+        &mut self,
+        new_mode: VaultMode,
+        new_password: Option<String>,
+    ) -> Result<VaultStatus> {
+        self.ensure_unlocked()?;
+        if new_mode == VaultMode::Password {
+            let pw = new_password.as_deref().unwrap_or("");
+            if pw.len() < 4 {
+                bail!("Master password must be at least 4 characters long");
+            }
+        }
+        self.mode = Some(new_mode.clone());
+        self.master_password = if new_mode == VaultMode::Password {
+            new_password.map(Zeroizing::new)
+        } else {
+            None
+        };
+        self.save_vault()?;
+        Ok(self.status())
+    }
+
+    pub fn ensure_unlocked(&self) -> Result<()> {
+        if !self.unlocked {
+            bail!("Vault is locked — unlock it first");
+        }
+        Ok(())
+    }
+
+    pub fn save_vault(&self) -> Result<()> {
+        self.ensure_unlocked()?;
+        let mode = self
+            .mode
+            .as_ref()
+            .ok_or_else(|| anyhow!("Vault mode is not initialized"))?;
+
+        let payload = VaultPayload {
+            accounts: self.accounts.clone(),
+        };
+        let plain = Zeroizing::new(serde_json::to_vec(&payload)?);
+        let encrypted = encrypt_vault(
+            &plain,
+            mode,
+            self.master_password.as_ref().map(|z| z.as_str()),
+        )?;
+
+        // Keep rolling backup before overwriting existing vault
+        if self.vault_path.exists() {
+            let stamp = Utc::now().format("%Y%m%d_%H%M%S");
+            let backup_file = self.backups_dir.join(format!("vault_{stamp}.orb.bak"));
+            let _ = fs::copy(&self.vault_path, &backup_file);
+            self.prune_old_backups(12);
+        }
+
+        // Atomic write via temp file
+        let tmp_path = self.vault_path.with_extension("orb.tmp");
+        fs::write(&tmp_path, &encrypted).context("Failed to write temporary vault file")?;
+        fs::rename(&tmp_path, &self.vault_path).context("Failed to commit vault file atomically")?;
+        Ok(())
+    }
+
+    fn prune_old_backups(&self, keep: usize) {
+        if let Ok(entries) = fs::read_dir(&self.backups_dir) {
+            let mut files: Vec<_> = entries
+                .flatten()
+                .filter(|e| e.path().is_file())
+                .collect();
+            files.sort_by_key(|e| e.metadata().and_then(|m| m.modified()).ok());
+            if files.len() > keep {
+                for old in &files[..files.len() - keep] {
+                    let _ = fs::remove_file(old.path());
+                }
+            }
+        }
+    }
+
+    pub fn account_views(&self) -> Result<Vec<AccountView>> {
+        self.ensure_unlocked()?;
+        Ok(self.accounts.iter().map(AccountView::from).collect())
+    }
+
+    pub fn accounts_cloned(&self) -> Result<Vec<Account>> {
+        self.ensure_unlocked()?;
+        Ok(self.accounts.clone())
+    }
+
+    pub fn get_account(&self, id: &str) -> Result<Account> {
+        self.ensure_unlocked()?;
+        self.accounts
+            .iter()
+            .find(|a| a.id == id || a.username.eq_ignore_ascii_case(id) || a.user_id.to_string() == id)
+            .cloned()
+            .ok_or_else(|| anyhow!("Account `{id}` not found"))
+    }
+
+    pub fn get_any_valid_account(&self) -> Option<Account> {
+        if !self.unlocked {
+            return None;
+        }
+        self.accounts
+            .iter()
+            .find(|a| a.valid && !a.security_token.is_empty())
+            .or_else(|| self.accounts.first())
+            .cloned()
+    }
+
+    pub fn upsert_account(&mut self, mut account: Account) -> Result<AccountView> {
+        self.ensure_unlocked()?;
+        if account.browser_tracker_id.is_empty() {
+            account.browser_tracker_id = generate_browser_tracker_id();
+        }
+        if account.created_at.is_empty() {
+            account.created_at = Utc::now().to_rfc3339();
+        }
+
+        if let Some(existing) = self
+            .accounts
+            .iter_mut()
+            .find(|a| (account.user_id > 0 && a.user_id == account.user_id) || a.id == account.id)
+        {
+            existing.username = account.username;
+            if account.display_name.is_some() {
+                existing.display_name = account.display_name;
+            }
+            if !account.security_token.is_empty() {
+                existing.security_token = account.security_token;
+            }
+            existing.valid = account.valid;
+            if account.robux.is_some() {
+                existing.robux = account.robux;
+            }
+            if account.avatar_url.is_some() {
+                existing.avatar_url = account.avatar_url;
+            }
+            if account.region.is_some() {
+                existing.region = account.region;
+            }
+            if !account.alias.is_empty() {
+                existing.alias = account.alias;
+            }
+            if !account.description.is_empty() {
+                existing.description = account.description;
+            }
+            let view = AccountView::from(&*existing);
+            self.save_vault()?;
+            return Ok(view);
+        }
+
+        if account.id.is_empty() {
+            account.id = Uuid::new_v4().to_string();
+        }
+        let view = AccountView::from(&account);
+        self.accounts.push(account);
+        self.save_vault()?;
+        Ok(view)
+    }
+
+    pub fn update_account_metadata(
+        &mut self,
+        id: &str,
+        alias: Option<String>,
+        description: Option<String>,
+        group: Option<String>,
+        tags: Option<Vec<String>>,
+        max_fps: Option<Option<u32>>,
+        fields: Option<std::collections::BTreeMap<String, String>>,
+    ) -> Result<AccountView> {
+        self.ensure_unlocked()?;
+        let acc = self
+            .accounts
+            .iter_mut()
+            .find(|a| a.id == id)
+            .ok_or_else(|| anyhow!("Account not found"))?;
+        if let Some(v) = alias {
+            acc.alias = v;
+        }
+        if let Some(v) = description {
+            acc.description = v;
+        }
+        if let Some(v) = group {
+            acc.group = if v.trim().is_empty() {
+                "Default".to_string()
+            } else {
+                v.trim().to_string()
+            };
+        }
+        if let Some(v) = tags {
+            acc.tags = v;
+        }
+        if let Some(v) = max_fps {
+            acc.max_fps = v;
+        }
+        if let Some(v) = fields {
+            acc.fields = v;
+        }
+        let view = AccountView::from(&*acc);
+        self.save_vault()?;
+        Ok(view)
+    }
+
+    pub fn update_account_runtime(
+        &mut self,
+        id: &str,
+        valid: Option<bool>,
+        robux: Option<i64>,
+        avatar_url: Option<String>,
+        display_name: Option<String>,
+        last_use: Option<String>,
+        presence: Option<crate::models::UserPresence>,
+        new_cookie: Option<String>,
+        window_rect: Option<WindowGeometry>,
+    ) -> Result<()> {
+        if !self.unlocked {
+            return Ok(());
+        }
+        let mut persist = false;
+        if let Some(acc) = self.accounts.iter_mut().find(|a| a.id == id) {
+            if let Some(v) = valid {
+                if acc.valid != v {
+                    acc.valid = v;
+                    persist = true;
+                }
+            }
+            if let Some(v) = robux {
+                acc.robux = Some(v);
+                persist = true;
+            }
+            if let Some(v) = avatar_url {
+                acc.avatar_url = Some(v);
+                persist = true;
+            }
+            if let Some(v) = display_name {
+                acc.display_name = Some(v);
+                persist = true;
+            }
+            if let Some(v) = last_use {
+                acc.last_use = Some(v);
+                persist = true;
+            }
+            if let Some(p) = presence {
+                acc.presence = Some(p);
+            }
+            if let Some(c) = new_cookie {
+                acc.security_token = c;
+                persist = true;
+            }
+            if let Some(r) = window_rect {
+                acc.window_rect = Some(r);
+                persist = true;
+            }
+        }
+        if persist {
+            self.save_vault()?;
+        }
+        Ok(())
+    }
+
+    pub fn remove_accounts(&mut self, ids: &[String]) -> Result<usize> {
+        self.ensure_unlocked()?;
+        let before = self.accounts.len();
+        self.accounts.retain(|a| !ids.contains(&a.id));
+        let removed = before - self.accounts.len();
+        if removed > 0 {
+            self.save_vault()?;
+        }
+        Ok(removed)
+    }
+
+    pub fn import_legacy_ram(
+        &mut self,
+        path: &str,
+        password: Option<&str>,
+    ) -> Result<ImportResult> {
+        self.ensure_unlocked()?;
+        let bytes = fs::read(path).with_context(|| format!("Failed to read `{path}`"))?;
+        let (source_format, legacy_list) = decrypt_legacy_ram_accounts(&bytes, password)?;
+
+        let mut imported = 0usize;
+        let mut updated = 0usize;
+        let mut skipped = 0usize;
+
+        for leg in legacy_list {
+            if leg.security_token.trim().is_empty() && leg.username.trim().is_empty() {
+                skipped += 1;
+                continue;
+            }
+            let fields = leg.fields.unwrap_or_default();
+            let max_fps = fields
+                .get("MaxFPS")
+                .and_then(|v| v.parse::<u32>().ok());
+            let window_rect = match (
+                fields.get("Window_Position_X").and_then(|v| v.parse::<i32>().ok()),
+                fields.get("Window_Position_Y").and_then(|v| v.parse::<i32>().ok()),
+                fields.get("Window_Width").and_then(|v| v.parse::<i32>().ok()),
+                fields.get("Window_Height").and_then(|v| v.parse::<i32>().ok()),
+            ) {
+                (Some(x), Some(y), Some(width), Some(height)) if width > 50 && height > 50 => {
+                    Some(WindowGeometry {
+                        x,
+                        y,
+                        width,
+                        height,
+                    })
+                }
+                _ => None,
+            };
+
+            let tracker = leg
+                .browser_tracker_id
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(generate_browser_tracker_id);
+
+            if let Some(existing) = self.accounts.iter_mut().find(|a| {
+                (leg.user_id > 0 && a.user_id == leg.user_id)
+                    || (!leg.username.is_empty() && a.username.eq_ignore_ascii_case(&leg.username))
+            }) {
+                if !leg.security_token.is_empty() {
+                    existing.security_token = leg.security_token;
+                }
+                if let Some(alias) = leg.alias.filter(|s| !s.is_empty()) {
+                    existing.alias = alias;
+                }
+                if let Some(desc) = leg.description.filter(|s| !s.is_empty()) {
+                    existing.description = desc;
+                }
+                if let Some(grp) = leg.group.filter(|s| !s.is_empty()) {
+                    existing.group = grp;
+                }
+                if max_fps.is_some() {
+                    existing.max_fps = max_fps;
+                }
+                if window_rect.is_some() {
+                    existing.window_rect = window_rect;
+                }
+                for (k, v) in fields {
+                    existing.fields.entry(k).or_insert(v);
+                }
+                updated += 1;
+            } else {
+                self.accounts.push(Account {
+                    id: Uuid::new_v4().to_string(),
+                    user_id: leg.user_id,
+                    username: leg.username,
+                    display_name: None,
+                    alias: leg.alias.unwrap_or_default(),
+                    description: leg.description.unwrap_or_default(),
+                    group: leg.group.filter(|s| !s.is_empty()).unwrap_or_else(|| "Default".to_string()),
+                    tags: vec!["RAM Import".to_string()],
+                    security_token: leg.security_token,
+                    browser_tracker_id: tracker,
+                    valid: leg.valid,
+                    robux: None,
+                    avatar_url: None,
+                    region: leg.region,
+                    last_use: leg.last_use,
+                    created_at: Utc::now().to_rfc3339(),
+                    fields,
+                    max_fps,
+                    window_rect,
+                    presence: None,
+                });
+                imported += 1;
+            }
+        }
+
+        self.save_vault()?;
+        Ok(ImportResult {
+            imported,
+            updated,
+            skipped,
+            source_format,
+        })
+    }
+
+    pub fn settings(&self) -> AppSettings {
+        self.settings.clone()
+    }
+
+    pub fn save_settings(&mut self, settings: AppSettings) -> Result<AppSettings> {
+        self.settings = settings.clone();
+        let json = serde_json::to_string_pretty(&self.settings)?;
+        let tmp = self.settings_path.with_extension("json.tmp");
+        fs::write(&tmp, json)?;
+        fs::rename(&tmp, &self.settings_path)?;
+        Ok(settings)
+    }
+
+    pub fn favorites(&self) -> Vec<FavoriteGame> {
+        self.favorites.clone()
+    }
+
+    pub fn upsert_favorite(&mut self, fav: FavoriteGame) -> Result<Vec<FavoriteGame>> {
+        if let Some(existing) = self.favorites.iter_mut().find(|f| f.place_id == fav.place_id) {
+            *existing = fav;
+        } else {
+            self.favorites.insert(0, fav);
+        }
+        let json = serde_json::to_string_pretty(&self.favorites)?;
+        fs::write(&self.favorites_path, json)?;
+        Ok(self.favorites.clone())
+    }
+
+    pub fn remove_favorite(&mut self, place_id: i64) -> Result<Vec<FavoriteGame>> {
+        self.favorites.retain(|f| f.place_id != place_id);
+        let json = serde_json::to_string_pretty(&self.favorites)?;
+        fs::write(&self.favorites_path, json)?;
+        Ok(self.favorites.clone())
+    }
+
+    pub fn recents(&self) -> Vec<RecentGame> {
+        self.recents.clone()
+    }
+
+    pub fn record_recent(&mut self, game: RecentGame) -> Result<Vec<RecentGame>> {
+        self.recents.retain(|r| r.place_id != game.place_id);
+        self.recents.insert(0, game);
+        if self.recents.len() > 16 {
+            self.recents.truncate(16);
+        }
+        let json = serde_json::to_string_pretty(&self.recents)?;
+        fs::write(&self.recents_path, json)?;
+        Ok(self.recents.clone())
+    }
+}
+
+pub fn generate_browser_tracker_id() -> String {
+    let mut rng = rand::thread_rng();
+    let a: u32 = rng.gen_range(100_000..175_000);
+    let b: u32 = rng.gen_range(100_000..900_000);
+    format!("{a}{b}")
+}
