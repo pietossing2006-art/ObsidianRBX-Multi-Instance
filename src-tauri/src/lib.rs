@@ -51,27 +51,32 @@ pub fn run() {
         .setup(move |app| {
             let handle = app.handle().clone();
             let tray_state = Arc::clone(&boot_state);
-            let _ = tray::setup_system_tray(&handle, Arc::clone(&tray_state));
+            if let Err(e) = tray::setup_system_tray(&handle, Arc::clone(&tray_state)) {
+                tracing::warn!("System tray setup warning: {e}");
+            }
 
-            // Spawn Crash & Disconnect Auto-Rejoin Watchdog
+            // Read startup settings on the main thread so global hotkey registers cleanly on Windows
+            let startup_settings = boot_state.vault.blocking_lock().settings();
+            if let Err(e) = tray::sync_global_tile_hotkey(
+                &handle,
+                Arc::clone(&boot_state),
+                startup_settings.enable_global_tile_hotkey,
+                &startup_settings.tile_hotkey,
+            ) {
+                tracing::warn!("Global hotkey registration warning: {e}");
+            }
+
+            // Spawn Crash & Disconnect Auto-Rejoin Watchdog on Tauri's async runtime
             watchdog::spawn_watchdog_loop(Arc::clone(&boot_state));
 
-            // Start Local REST API & register global Tile hotkey on startup
-            tauri::async_runtime::spawn(async move {
-                let settings = boot_state.vault.lock().await.settings();
-                if settings.local_api.enabled {
+            // Start Local REST API if enabled
+            if startup_settings.local_api.enabled {
+                let api_port = startup_settings.local_api.port;
+                tauri::async_runtime::spawn(async move {
                     let mut api = boot_state.local_api.lock().await;
-                    let _ = api
-                        .start(Arc::clone(&boot_state), settings.local_api.port)
-                        .await;
-                }
-                let _ = tray::sync_global_tile_hotkey(
-                    &handle,
-                    Arc::clone(&boot_state),
-                    settings.enable_global_tile_hotkey,
-                    &settings.tile_hotkey,
-                );
-            });
+                    let _ = api.start(Arc::clone(&boot_state), api_port).await;
+                });
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

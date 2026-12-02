@@ -1258,12 +1258,18 @@ pub async fn update_settings(
         prot.set_multi_roblox(saved.multi_roblox);
         prot.set_cookie_lock_773(saved.cookie_lock_773);
     }
-    let _ = tray::sync_global_tile_hotkey(
-        &app,
-        Arc::clone(&state),
-        saved.enable_global_tile_hotkey,
-        &saved.tile_hotkey,
-    );
+    let app_for_hotkey = app.clone();
+    let state_for_hotkey = Arc::clone(&state);
+    let enable_hotkey = saved.enable_global_tile_hotkey;
+    let hotkey_str = saved.tile_hotkey.clone();
+    let _ = app.run_on_main_thread(move || {
+        let _ = tray::sync_global_tile_hotkey(
+            &app_for_hotkey,
+            state_for_hotkey,
+            enable_hotkey,
+            &hotkey_str,
+        );
+    });
     Ok(saved)
 }
 

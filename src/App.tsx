@@ -35,7 +35,7 @@ import { UpdateModal } from "./components/UpdateModal";
 
 export default function App() {
   const [vaultStatus, setVaultStatus] = useState<VaultStatus | null>(null);
-  const [appVersion, setAppVersion] = useState("1.1.0");
+  const [appVersion, setAppVersion] = useState("1.1.2");
   const [booting, setBooting] = useState(true);
   const [activeTab, setActiveTab] = useState<NavTab>("dashboard");
 
@@ -111,7 +111,7 @@ export default function App() {
         const [vs, cfg, ver] = await Promise.all([
           api.getVaultStatus(),
           api.getSettings(),
-          getVersion().catch(() => "1.1.0"),
+          getVersion().catch(() => "1.1.2"),
         ]);
         setAppVersion(ver);
         setVaultStatus(vs);
