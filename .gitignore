@@ -22,6 +22,10 @@ installer/src-tauri/target/
 release-out/
 release-artifacts/
 
+# Local 1-click release helper scripts (keep repo clean)
+release.bat
+release.mjs
+
 # Vault, credentials, backups & user runtime data (NEVER commit)
 *.orb
 *.orb.bak
@@ -31,6 +35,7 @@ AccountData.json.*
 settings.json
 favorites.json
 recents.json
+squads.json
 backups/
 ObsidianRBXData/
 

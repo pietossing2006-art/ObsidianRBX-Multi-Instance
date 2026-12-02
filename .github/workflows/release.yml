@@ -44,8 +44,24 @@ jobs:
           if ("${{ github.event_name }}" -eq "workflow_dispatch") {
             $bump = "${{ inputs.bump }}"
             if ($bump -ne "current") {
-              node release.mjs $bump --no-push
-              $ver = (Get-Content package.json | ConvertFrom-Json).version
+              $cur = (Get-Content package.json -Raw | ConvertFrom-Json).version
+              $parts = $cur.Split('.') | ForEach-Object { [int]$_ }
+              if ($bump -eq "patch") { $parts[2]++ }
+              elseif ($bump -eq "minor") { $parts[1]++; $parts[2] = 0 }
+              elseif ($bump -eq "major") { $parts[0]++; $parts[1] = 0; $parts[2] = 0 }
+              $ver = "$($parts[0]).$($parts[1]).$($parts[2])"
+              foreach ($f in @("package.json", "src-tauri/tauri.conf.json", "installer/package.json", "installer/src-tauri/tauri.conf.json")) {
+                $full = (Resolve-Path $f).Path
+                $raw = [System.IO.File]::ReadAllText($full)
+                $next = [regex]::Replace($raw, '("version"\s*:\s*)"[^"]+"', "`${1}`"$ver`"", 1)
+                [System.IO.File]::WriteAllText($full, $next)
+              }
+              foreach ($f in @("src-tauri/Cargo.toml", "installer/src-tauri/Cargo.toml")) {
+                $full = (Resolve-Path $f).Path
+                $raw = [System.IO.File]::ReadAllText($full)
+                $next = [regex]::Replace($raw, '(?m)(^version\s*=\s*)"[^"]+"', "`${1}`"$ver`"", 1)
+                [System.IO.File]::WriteAllText($full, $next)
+              }
               $tag = "v$ver"
               git config user.name "github-actions[bot]"
               git config user.email "github-actions[bot]@users.noreply.github.com"
