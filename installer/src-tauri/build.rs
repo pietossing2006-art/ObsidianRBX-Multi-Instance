@@ -4,53 +4,86 @@ use sha2::{Digest, Sha256};
 use std::env;
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-fn main() {
-    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
-    let payload_path = manifest_dir
-        .join("..")
-        .join("..")
-        .join("src-tauri")
-        .join("target")
-        .join("release")
-        .join("obsidian-rbx.exe");
-
-    println!("cargo:rerun-if-changed={}", payload_path.display());
-
-    let raw_bytes = fs::read(&payload_path).unwrap_or_else(|e| {
-        panic!(
-            "Failed to read compiled ObsidianRBX payload at {}: {e}\nBuild the main app release binary first!",
-            payload_path.display()
-        )
+fn compress_binary(src: &Path, out_path: &Path, label: &str) -> (String, usize, usize) {
+    println!("cargo:rerun-if-changed={}", src.display());
+    let raw_bytes = fs::read(src).unwrap_or_else(|e| {
+        panic!("Failed to read compiled {label} at {}: {e}", src.display())
     });
-
     let sha256_hex = hex::encode(Sha256::digest(&raw_bytes));
     let raw_size = raw_bytes.len();
 
     let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
     encoder
         .write_all(&raw_bytes)
-        .expect("Failed to compress payload");
+        .expect("Failed to compress binary");
     let compressed = encoder.finish().expect("Failed to finish gzip compression");
     let gz_size = compressed.len();
 
+    fs::write(out_path, &compressed).expect("Failed to write compressed payload to OUT_DIR");
+    (sha256_hex, raw_size, gz_size)
+}
+
+fn main() {
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let repo_root = manifest_dir.join("..").join("..");
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
-    let out_payload = out_dir.join("obsidian-rbx.exe.gz");
-    fs::write(&out_payload, &compressed).expect("Failed to write compressed payload to OUT_DIR");
 
-    // Copy official app icons into OUT_DIR so the installer deploys real resources/
-    let icons_dir = manifest_dir.join("..").join("..").join("src-tauri").join("icons");
-    let ico_src = icons_dir.join("icon.ico");
-    let png_src = icons_dir.join("icon.png");
-    println!("cargo:rerun-if-changed={}", ico_src.display());
-    println!("cargo:rerun-if-changed={}", png_src.display());
-    fs::copy(&ico_src, out_dir.join("icon.ico")).expect("Failed to copy icon.ico to OUT_DIR");
-    fs::copy(&png_src, out_dir.join("logo.png")).expect("Failed to copy icon.png to OUT_DIR");
+    let app_bin = repo_root
+        .join("src-tauri")
+        .join("target")
+        .join("release")
+        .join("obsidian-rbx.exe");
+    let cli_bin = repo_root
+        .join("cli")
+        .join("target")
+        .join("release")
+        .join("obsidian-cli.exe");
+    let guard_dll = repo_root
+        .join("native-guard")
+        .join("target")
+        .join("release")
+        .join("obsidian_guard.dll");
 
-    println!("cargo:rustc-env=OBSIDIAN_PAYLOAD_SHA256={sha256_hex}");
-    println!("cargo:rustc-env=OBSIDIAN_PAYLOAD_RAW_SIZE={raw_size}");
-    println!("cargo:rustc-env=OBSIDIAN_PAYLOAD_GZ_SIZE={gz_size}");
+    let (app_sha, app_raw, app_gz) = compress_binary(
+        &app_bin,
+        &out_dir.join("obsidian-rbx.exe.gz"),
+        "ObsidianRBX main executable",
+    );
+    let (cli_sha, cli_raw, cli_gz) = compress_binary(
+        &cli_bin,
+        &out_dir.join("obsidian-cli.exe.gz"),
+        "obsidian-cli companion tool",
+    );
+    let (dll_sha, dll_raw, dll_gz) = compress_binary(
+        &guard_dll,
+        &out_dir.join("obsidian_guard.dll.gz"),
+        "obsidian_guard native Win32 DLL",
+    );
+
+    // Copy official app icons into OUT_DIR so installer deploys real resources/
+    let icons_dir = repo_root.join("src-tauri").join("icons");
+    for (src_name, dst_name) in [
+        ("icon.ico", "icon.ico"),
+        ("icon.png", "logo.png"),
+        ("32x32.png", "icon-32.png"),
+        ("128x128.png", "icon-128.png"),
+    ] {
+        let src = icons_dir.join(src_name);
+        println!("cargo:rerun-if-changed={}", src.display());
+        fs::copy(&src, out_dir.join(dst_name))
+            .unwrap_or_else(|e| panic!("Failed to copy {src_name}: {e}"));
+    }
+
+    let total_raw = app_raw + cli_raw + dll_raw;
+    let total_gz = app_gz + cli_gz + dll_gz;
+
+    println!("cargo:rustc-env=OBSIDIAN_PAYLOAD_SHA256={app_sha}");
+    println!("cargo:rustc-env=OBSIDIAN_CLI_SHA256={cli_sha}");
+    println!("cargo:rustc-env=OBSIDIAN_DLL_SHA256={dll_sha}");
+    println!("cargo:rustc-env=OBSIDIAN_PAYLOAD_RAW_SIZE={total_raw}");
+    println!("cargo:rustc-env=OBSIDIAN_PAYLOAD_GZ_SIZE={total_gz}");
 
     tauri_build::build();
 }

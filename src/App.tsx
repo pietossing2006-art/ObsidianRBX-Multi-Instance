@@ -13,12 +13,17 @@ import type {
   RecentGame,
   RunningInstance,
   SystemProtectionStatus,
+  SystemTelemetrySnapshot,
+  ThemeDescriptor,
   ToastMessage,
   UpdateCheckResult,
   VaultMode,
   VaultStatus,
   WatchdogStatusSnapshot,
 } from "./types";
+import { TitleBar } from "./components/TitleBar";
+import { StatusBar } from "./components/StatusBar";
+import { CommandPalette } from "./components/CommandPalette";
 import { LockScreen } from "./components/LockScreen";
 import { Sidebar } from "./components/Sidebar";
 import { DashboardView } from "./components/DashboardView";
@@ -30,12 +35,13 @@ import { ServerBrowserView } from "./components/ServerBrowserView";
 import { InstancesView } from "./components/InstancesView";
 import { FastFlagsView } from "./components/FastFlagsView";
 import { LocalApiView } from "./components/LocalApiView";
+import { SystemView } from "./components/SystemView";
 import { SettingsView } from "./components/SettingsView";
 import { UpdateModal } from "./components/UpdateModal";
 
 export default function App() {
   const [vaultStatus, setVaultStatus] = useState<VaultStatus | null>(null);
-  const [appVersion, setAppVersion] = useState("1.2.0");
+  const [appVersion, setAppVersion] = useState("1.3.0");
   const [booting, setBooting] = useState(true);
   const [activeTab, setActiveTab] = useState<NavTab>("dashboard");
 
@@ -46,11 +52,14 @@ export default function App() {
 
   const [instances, setInstances] = useState<RunningInstance[]>([]);
   const [watchdog, setWatchdog] = useState<WatchdogStatusSnapshot | null>(null);
+  const [telemetry, setTelemetry] = useState<SystemTelemetrySnapshot | null>(null);
+  const [themes, setThemes] = useState<ThemeDescriptor[]>([]);
   const [protection, setProtection] = useState<SystemProtectionStatus | null>(null);
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [apiStatus, setApiStatus] = useState<LocalApiStatus | null>(null);
   const [favorites, setFavorites] = useState<FavoriteGame[]>([]);
   const [recents, setRecents] = useState<RecentGame[]>([]);
+  const [showPalette, setShowPalette] = useState(false);
 
   // Quick Launch shared state
   const [placeId, setPlaceId] = useState("");
@@ -76,11 +85,13 @@ export default function App() {
   );
 
   const loadWorkspaceData = useCallback(async () => {
-    const [accs, sqs, insts, wd, prot, cfg, favs, recs, apiStat] = await Promise.all([
+    const [accs, sqs, insts, wd, tel, thms, prot, cfg, favs, recs, apiStat] = await Promise.all([
       api.listAccounts(),
       api.listSquads(),
       api.listRunningInstances(),
       api.getWatchdogStatus(),
+      api.getSystemTelemetry(),
+      api.listThemes(),
       api.getProtectionStatus(),
       api.getSettings(),
       api.listFavorites(),
@@ -91,6 +102,8 @@ export default function App() {
     setSquads(sqs);
     setInstances(insts);
     setWatchdog(wd);
+    setTelemetry(tel);
+    setThemes(thms);
     setProtection(prot);
     setSettings(cfg);
     setFavorites(favs);
@@ -108,14 +121,18 @@ export default function App() {
   useEffect(() => {
     (async () => {
       try {
-        const [vs, cfg, ver] = await Promise.all([
+        const [vs, cfg, thms, tel, ver] = await Promise.all([
           api.getVaultStatus(),
           api.getSettings(),
-          getVersion().catch(() => "1.2.0"),
+          api.listThemes().catch(() => []),
+          api.getSystemTelemetry().catch(() => null),
+          getVersion().catch(() => "1.3.0"),
         ]);
         setAppVersion(ver);
         setVaultStatus(vs);
         setSettings(cfg);
+        setThemes(thms);
+        setTelemetry(tel);
         if (vs.unlocked) {
           await loadWorkspaceData();
           api
@@ -156,13 +173,42 @@ export default function App() {
     }
   }, [pushToast]);
 
-  // Live polling for Roblox instances & Watchdog (every 4s) and presence (per settings)
+  // Apply selected Studio theme CSS variables live
+  useEffect(() => {
+    const activeId = settings?.themeId || "obsidian-amethyst";
+    const active = themes.find((t) => t.id === activeId);
+    if (!active) return;
+    const root = document.documentElement.style;
+    root.setProperty("--accent-primary", active.accentPrimary);
+    root.setProperty("--accent-secondary", active.accentSecondary);
+    root.setProperty("--accent-glow", active.accentGlow);
+    root.setProperty("--accent-glow-secondary", active.accentGlowSecondary);
+    root.setProperty("--surface-bg", active.surfaceBg);
+  }, [settings?.themeId, themes]);
+
+  // Global Ctrl+K Command Palette shortcut
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k" && vaultStatus?.unlocked) {
+        e.preventDefault();
+        setShowPalette((prev) => !prev);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [vaultStatus?.unlocked]);
+
+  // Live polling for Roblox instances & Watchdog (every 4s), telemetry (12s), and presence
   useEffect(() => {
     if (!vaultStatus?.unlocked) return;
     const instTimer = window.setInterval(() => {
       api.listRunningInstances().then(setInstances).catch(() => {});
       api.getWatchdogStatus().then(setWatchdog).catch(() => {});
     }, 4000);
+
+    const telTimer = window.setInterval(() => {
+      api.getSystemTelemetry().then(setTelemetry).catch(() => {});
+    }, 12000);
 
     const pollMs = Math.max(10, settings?.presencePollSecs ?? 30) * 1000;
     const presTimer = window.setInterval(() => {
@@ -171,6 +217,7 @@ export default function App() {
 
     return () => {
       window.clearInterval(instTimer);
+      window.clearInterval(telTimer);
       window.clearInterval(presTimer);
     };
   }, [vaultStatus?.unlocked, settings?.presencePollSecs]);
@@ -415,23 +462,42 @@ export default function App() {
     }
   };
 
+  const handleQuickSelectTheme = async (themeId: string) => {
+    if (!settings) return;
+    try {
+      const saved = await api.updateSettings({ ...settings, themeId });
+      setSettings(saved);
+    } catch (err) {
+      pushToast("error", "Theme switch failed", String(err));
+    }
+  };
+
   if (!vaultStatus || !vaultStatus.unlocked) {
     return (
-      <>
-        <LockScreen
-          status={
-            vaultStatus ?? {
-              exists: false,
-              unlocked: false,
-              mode: null,
-              accountCount: 0,
-              vaultPath: "",
-              ramDetectedPath: null,
-            }
-          }
-          onInit={handleInitVault}
-          onUnlock={handleUnlockVault}
+      <div className="flex flex-col h-screen w-screen overflow-hidden">
+        <TitleBar
+          appVersion={appVersion}
+          unlocked={false}
+          runningCount={0}
+          watchdogEnabled={false}
+          telemetry={telemetry}
         />
+        <div className="flex-1 overflow-y-auto">
+          <LockScreen
+            status={
+              vaultStatus ?? {
+                exists: false,
+                unlocked: false,
+                mode: null,
+                accountCount: 0,
+                vaultPath: "",
+                ramDetectedPath: null,
+              }
+            }
+            onInit={handleInitVault}
+            onUnlock={handleUnlockVault}
+          />
+        </div>
         {showUpdateModal && updateCheck && (
           <UpdateModal
             update={updateCheck}
@@ -440,29 +506,42 @@ export default function App() {
             onToast={pushToast}
           />
         )}
-      </>
+      </div>
     );
   }
 
+  const activeTheme =
+    themes.find((t) => t.id === (settings?.themeId || "obsidian-amethyst")) ?? null;
+
   return (
-    <div className="flex h-screen w-screen overflow-hidden">
-      <Sidebar
-        activeTab={activeTab}
-        onSelectTab={setActiveTab}
+    <div className="flex flex-col h-screen w-screen overflow-hidden">
+      <TitleBar
         appVersion={appVersion}
-        accountCount={accounts.length}
-        squadCount={squads.length}
+        unlocked={true}
         runningCount={instances.length}
         watchdogEnabled={watchdog?.enabled ?? settings?.watchdog.enabled ?? false}
-        apiRunning={apiStatus?.running ?? false}
-        protection={protection}
-        availableUpdate={updateCheck}
-        onOpenUpdateModal={() => setShowUpdateModal(true)}
-        onLockVault={handleLockVault}
+        telemetry={telemetry}
+        onOpenCommandPalette={() => setShowPalette(true)}
       />
 
-      <main className="flex-1 h-screen overflow-y-auto px-7 py-6">
-        <div className="max-w-7xl mx-auto">
+      <div className="flex flex-1 min-h-0 overflow-hidden">
+        <Sidebar
+          activeTab={activeTab}
+          onSelectTab={setActiveTab}
+          appVersion={appVersion}
+          accountCount={accounts.length}
+          squadCount={squads.length}
+          runningCount={instances.length}
+          watchdogEnabled={watchdog?.enabled ?? settings?.watchdog.enabled ?? false}
+          apiRunning={apiStatus?.running ?? false}
+          protection={protection}
+          availableUpdate={updateCheck}
+          onOpenUpdateModal={() => setShowUpdateModal(true)}
+          onLockVault={handleLockVault}
+        />
+
+        <main className="flex-1 h-full overflow-y-auto px-8 py-6">
+          <div className="max-w-[1540px] mx-auto">
           {activeTab === "dashboard" && (
             <DashboardView
               accounts={accounts}
@@ -578,10 +657,21 @@ export default function App() {
             <LocalApiView onStatusChanged={setApiStatus} onToast={pushToast} />
           )}
 
+          {activeTab === "system" && (
+            <SystemView
+              telemetry={telemetry}
+              onRefreshTelemetry={async () => {
+                setTelemetry(await api.getSystemTelemetry());
+              }}
+              onToast={pushToast}
+            />
+          )}
+
           {activeTab === "settings" && settings && (
             <SettingsView
               appVersion={appVersion}
               settings={settings}
+              themes={themes}
               vaultStatus={vaultStatus}
               protection={protection}
               lastUpdateCheck={updateCheck}
@@ -591,6 +681,7 @@ export default function App() {
                 setProtection(await api.getProtectionStatus());
                 setWatchdog(await api.getWatchdogStatus());
               }}
+              onQuickSelectTheme={handleQuickSelectTheme}
               onVaultStatusChanged={setVaultStatus}
               onOpenRamImporter={() => setAddModalTab("ram")}
               onCheckUpdates={checkUpdates}
@@ -598,10 +689,60 @@ export default function App() {
               onToast={pushToast}
             />
           )}
-        </div>
-      </main>
+          </div>
+        </main>
+      </div>
+
+      <StatusBar
+        telemetry={telemetry}
+        instances={instances}
+        activeTheme={activeTheme}
+        tileHotkey={settings?.enableGlobalTileHotkey ? settings.tileHotkey : "Off"}
+        apiRunning={apiStatus?.running ?? false}
+        onOpenFolder={() => {
+          api.openProgramFolder().catch((err) => pushToast("error", "Open folder failed", String(err)));
+        }}
+        onNavigateSystem={() => setActiveTab("system")}
+      />
 
       {/* Modals & Drawers */}
+      {showPalette && (
+        <CommandPalette
+          accounts={accounts}
+          squads={squads}
+          themes={themes}
+          onClose={() => setShowPalette(false)}
+          onNavigate={setActiveTab}
+          onLaunchSquad={handleLaunchSquad}
+          onOpenBrowser={handleOpenBrowser}
+          onInspectAccount={setInspectingAccount}
+          onTileWindows={async () => {
+            const n = await api.tileInstances(undefined, 6);
+            pushToast("success", "Windows Tiled", `Arranged ${n} active Roblox client(s).`);
+          }}
+          onOpenProgramFolder={() => {
+            api.openProgramFolder().catch(() => {});
+          }}
+          onExportDiagnostics={async () => {
+            try {
+              const res = await api.exportDiagnosticsBundle();
+              pushToast("success", "Diagnostics Exported", res.path);
+            } catch (err) {
+              pushToast("error", "Export failed", String(err));
+            }
+          }}
+          onCheckUpdates={async () => {
+            const res = await checkUpdates();
+            if (res?.updateAvailable) setShowPalette(false);
+            if (res?.updateAvailable) setShowUpdateModal(true);
+            else if (res?.status === "up_to_date") {
+              pushToast("success", "Up to Date", res.message ?? "Latest release installed.");
+            }
+          }}
+          onSelectTheme={handleQuickSelectTheme}
+          onLockVault={handleLockVault}
+        />
+      )}
       {addModalTab && (
         <AddAccountModal
           initialTab={addModalTab}

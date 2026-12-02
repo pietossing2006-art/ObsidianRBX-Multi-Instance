@@ -56,7 +56,7 @@ jobs:
                 $next = [regex]::Replace($raw, '("version"\s*:\s*)"[^"]+"', "`${1}`"$ver`"", 1)
                 [System.IO.File]::WriteAllText($full, $next)
               }
-              foreach ($f in @("src-tauri/Cargo.toml", "installer/src-tauri/Cargo.toml")) {
+              foreach ($f in @("src-tauri/Cargo.toml", "installer/src-tauri/Cargo.toml", "native-guard/Cargo.toml", "cli/Cargo.toml")) {
                 $full = (Resolve-Path $f).Path
                 $raw = [System.IO.File]::ReadAllText($full)
                 $next = [regex]::Replace($raw, '(?m)(^version\s*=\s*)"[^"]+"', "`${1}`"$ver`"", 1)
@@ -65,7 +65,7 @@ jobs:
               $tag = "v$ver"
               git config user.name "github-actions[bot]"
               git config user.email "github-actions[bot]@users.noreply.github.com"
-              git add package.json src-tauri/Cargo.toml src-tauri/tauri.conf.json installer/package.json installer/src-tauri/Cargo.toml installer/src-tauri/tauri.conf.json
+              git add package.json src-tauri/Cargo.toml src-tauri/tauri.conf.json installer/package.json installer/src-tauri/Cargo.toml installer/src-tauri/tauri.conf.json native-guard/Cargo.toml cli/Cargo.toml
               git commit -m "chore: release $tag [skip ci]"
               git tag $tag
               git push origin HEAD:main $tag
@@ -85,10 +85,12 @@ jobs:
         working-directory: src-tauri
         run: cargo test
 
-      - name: Install & Build ObsidianRBX main binary
+      - name: Install & Build ObsidianRBX main binary & native modules
         run: |
           npm ci
           npx tauri build --no-bundle
+          cargo build --release --manifest-path native-guard/Cargo.toml
+          cargo build --release --manifest-path cli/Cargo.toml
 
       - name: Install & Build ObsidianRBX-Setup installer
         working-directory: installer

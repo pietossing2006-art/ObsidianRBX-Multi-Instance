@@ -335,6 +335,10 @@ pub struct AppSettings {
     pub enable_global_tile_hotkey: bool,
     #[serde(default = "default_tile_hotkey")]
     pub tile_hotkey: String,
+    #[serde(default = "default_theme_id")]
+    pub theme_id: String,
+    #[serde(default = "default_true")]
+    pub enable_sound_effects: bool,
     #[serde(default)]
     pub watchdog: WatchdogConfig,
 }
@@ -345,6 +349,10 @@ fn default_update_channel() -> String {
 
 fn default_tile_hotkey() -> String {
     "Ctrl+Shift+T".to_string()
+}
+
+fn default_theme_id() -> String {
+    "obsidian-amethyst".to_string()
 }
 
 impl Default for AppSettings {
@@ -372,6 +380,8 @@ impl Default for AppSettings {
             minimize_to_tray: true,
             enable_global_tile_hotkey: true,
             tile_hotkey: default_tile_hotkey(),
+            theme_id: default_theme_id(),
+            enable_sound_effects: true,
             watchdog: WatchdogConfig::default(),
         }
     }
@@ -541,4 +551,69 @@ pub struct GameSearchItem {
     pub creator_name: Option<String>,
     pub player_count: Option<i64>,
     pub icon_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThemeDescriptor {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub accent_primary: String,
+    pub accent_secondary: String,
+    pub accent_glow: String,
+    pub accent_glow_secondary: String,
+    pub surface_bg: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemTelemetrySnapshot {
+    pub install_mode: String,
+    pub install_root: String,
+    pub webview_cache_dir: String,
+    pub guard_dll_loaded: bool,
+    pub guard_dll_version: Option<String>,
+    pub cli_present: bool,
+    pub system_ram_total_mb: u64,
+    pub system_ram_avail_mb: u64,
+    pub system_ram_used_pct: u8,
+    pub cpu_cores: u32,
+    pub roblox_process_count: u32,
+    pub installed_file_count: usize,
+    pub installed_total_mb: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogFileContent {
+    pub name: String,
+    pub path: String,
+    pub lines: Vec<String>,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IntegrityFileStatus {
+    pub path: String,
+    pub status: String,
+    pub expected_short: String,
+    pub actual_short: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IntegrityReport {
+    pub manifest_present: bool,
+    pub verified_count: usize,
+    pub issue_count: usize,
+    pub files: Vec<IntegrityFileStatus>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticsExportResult {
+    pub path: String,
+    pub size_bytes: u64,
 }

@@ -18,6 +18,8 @@ use zeroize::Zeroizing;
 pub struct ProgramLayout {
     pub root_dir: PathBuf,
     pub is_installed_mode: bool,
+    pub bin_dir: PathBuf,
+    pub native_dir: PathBuf,
     pub vault_dir: PathBuf,
     pub config_dir: PathBuf,
     pub squads_dir: PathBuf,
@@ -26,6 +28,11 @@ pub struct ProgramLayout {
     pub cache_dir: PathBuf,
     pub updates_dir: PathBuf,
     pub resources_dir: PathBuf,
+    pub themes_dir: PathBuf,
+    pub sounds_dir: PathBuf,
+    pub profiles_dir: PathBuf,
+    pub docs_dir: PathBuf,
+    pub diagnostics_dir: PathBuf,
 }
 
 fn dir_is_writable(dir: &Path) -> bool {
@@ -71,6 +78,8 @@ pub fn resolve_program_layout() -> Result<ProgramLayout> {
     };
 
     let layout = ProgramLayout {
+        bin_dir: root_dir.join("bin"),
+        native_dir: root_dir.join("native"),
         vault_dir: root_dir.join("vault"),
         config_dir: root_dir.join("config"),
         squads_dir: root_dir.join("squads"),
@@ -79,11 +88,18 @@ pub fn resolve_program_layout() -> Result<ProgramLayout> {
         cache_dir: root_dir.join("cache"),
         updates_dir: root_dir.join("updates"),
         resources_dir: root_dir.join("resources"),
+        themes_dir: root_dir.join("themes"),
+        sounds_dir: root_dir.join("sounds"),
+        profiles_dir: root_dir.join("profiles"),
+        docs_dir: root_dir.join("docs"),
+        diagnostics_dir: root_dir.join("diagnostics"),
         root_dir,
         is_installed_mode,
     };
 
     for dir in [
+        &layout.bin_dir,
+        &layout.native_dir,
         &layout.vault_dir,
         &layout.config_dir,
         &layout.squads_dir,
@@ -92,6 +108,11 @@ pub fn resolve_program_layout() -> Result<ProgramLayout> {
         &layout.cache_dir,
         &layout.updates_dir,
         &layout.resources_dir,
+        &layout.themes_dir,
+        &layout.sounds_dir,
+        &layout.profiles_dir,
+        &layout.docs_dir,
+        &layout.diagnostics_dir,
     ] {
         fs::create_dir_all(dir)
             .with_context(|| format!("Failed to create ObsidianRBX folder `{}`", dir.display()))?;

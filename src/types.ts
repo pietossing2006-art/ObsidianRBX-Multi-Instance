@@ -189,6 +189,8 @@ export interface AppSettings {
   minimizeToTray: boolean;
   enableGlobalTileHotkey: boolean;
   tileHotkey: string;
+  themeId: string;
+  enableSoundEffects: boolean;
   watchdog: WatchdogConfig;
 }
 
@@ -293,6 +295,59 @@ export interface LaunchOutcome {
   message: string;
 }
 
+export interface ThemeDescriptor {
+  id: string;
+  name: string;
+  description: string;
+  accentPrimary: string;
+  accentSecondary: string;
+  accentGlow: string;
+  accentGlowSecondary: string;
+  surfaceBg: string;
+}
+
+export interface SystemTelemetrySnapshot {
+  installMode: string;
+  installRoot: string;
+  webviewCacheDir: string;
+  guardDllLoaded: boolean;
+  guardDllVersion: string | null;
+  cliPresent: boolean;
+  systemRamTotalMb: number;
+  systemRamAvailMb: number;
+  systemRamUsedPct: number;
+  cpuCores: number;
+  robloxProcessCount: number;
+  installedFileCount: number;
+  installedTotalMb: number;
+}
+
+export interface LogFileContent {
+  name: string;
+  path: string;
+  lines: string[];
+  sizeBytes: number;
+}
+
+export interface IntegrityFileStatus {
+  path: string;
+  status: "verified" | "missing" | "mismatch" | "error" | string;
+  expectedShort: string;
+  actualShort: string | null;
+}
+
+export interface IntegrityReport {
+  manifestPresent: boolean;
+  verifiedCount: number;
+  issueCount: number;
+  files: IntegrityFileStatus[];
+}
+
+export interface DiagnosticsExportResult {
+  path: string;
+  sizeBytes: number;
+}
+
 export type NavTab =
   | "dashboard"
   | "accounts"
@@ -301,6 +356,7 @@ export type NavTab =
   | "instances"
   | "fastflags"
   | "api"
+  | "system"
   | "settings";
 
 export interface ToastMessage {

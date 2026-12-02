@@ -3,20 +3,25 @@ import type {
   AccountView,
   AppSettings,
   BulkImportReport,
+  DiagnosticsExportResult,
   FastFlagsState,
   FavoriteGame,
   GameSearchItem,
   ImportResult,
+  IntegrityReport,
   LaunchOutcome,
   LaunchRequest,
   LaunchSquad,
   LocalApiConfig,
   LocalApiStatus,
+  LogFileContent,
   RecentGame,
   RunningInstance,
   ServerPageResponse,
   ServerRegionResult,
   SystemProtectionStatus,
+  SystemTelemetrySnapshot,
+  ThemeDescriptor,
   UpdateCheckResult,
   VaultMode,
   VaultStatus,
@@ -187,4 +192,16 @@ export const api = {
 
   // Application lifecycle
   quitApplication: () => invoke<void>("quit_application"),
+
+  // System Suite, Native DLL Telemetry, Themes & Diagnostics
+  getSystemTelemetry: () => invoke<SystemTelemetrySnapshot>("get_system_telemetry"),
+  listThemes: () => invoke<ThemeDescriptor[]>("list_themes"),
+  readSystemLog: (name: string, maxLines = 150) =>
+    invoke<LogFileContent>("read_system_log", { name, maxLines }),
+  verifyInstallIntegrity: () => invoke<IntegrityReport>("verify_install_integrity"),
+  exportDiagnosticsBundle: () => invoke<DiagnosticsExportResult>("export_diagnostics_bundle"),
+  openProgramFolder: (subfolder?: string) =>
+    invoke<string>("open_program_folder", { subfolder: subfolder ?? null }),
+  playUiSound: (cue: "launch" | "rejoin" | "alert") =>
+    invoke<void>("play_ui_sound", { cue }),
 };

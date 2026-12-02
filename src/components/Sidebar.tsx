@@ -7,13 +7,14 @@ import {
   MonitorPlay,
   Gauge,
   Webhook,
+  Terminal,
   Settings,
   Lock,
   ShieldCheck,
   ShieldAlert,
 } from "lucide-react";
 import type { NavTab, SystemProtectionStatus, UpdateCheckResult } from "../types";
-import { ObsidianLogoSvg, UpdateOrbitSvg } from "./ObsidianIcons";
+import { UpdateOrbitSvg } from "./ObsidianIcons";
 
 interface Props {
   activeTab: NavTab;
@@ -38,13 +39,13 @@ const NAV_ITEMS: { id: NavTab; label: string; icon: React.FC<{ className?: strin
   { id: "instances", label: "Live Instances", icon: MonitorPlay },
   { id: "fastflags", label: "FastFlags & FPS", icon: Gauge },
   { id: "api", label: "Local REST API", icon: Webhook },
+  { id: "system", label: "System & Logs", icon: Terminal },
   { id: "settings", label: "Settings", icon: Settings },
 ];
 
 export const Sidebar: React.FC<Props> = ({
   activeTab,
   onSelectTab,
-  appVersion,
   accountCount,
   squadCount,
   runningCount,
@@ -56,24 +57,9 @@ export const Sidebar: React.FC<Props> = ({
   onLockVault,
 }) => {
   return (
-    <aside className="w-64 shrink-0 h-screen flex flex-col border-r border-white/[0.07] bg-[#0b0b11]/90 backdrop-blur-xl select-none">
-      {/* Brand Header */}
-      <div className="px-5 pt-5 pb-4 flex items-center gap-3">
-        <div className="w-10 h-10 rounded-xl bg-[#12111d] border border-violet-400/25 flex items-center justify-center shadow-lg shadow-violet-950/70 p-1.5">
-          <ObsidianLogoSvg className="w-full h-full" />
-        </div>
-        <div>
-          <div className="font-semibold tracking-tight text-white text-[15px] leading-tight">
-            ObsidianRBX
-          </div>
-          <div className="text-[11px] text-zinc-500 font-medium">
-            v{appVersion} Native Suite
-          </div>
-        </div>
-      </div>
-
+    <aside className="w-[268px] shrink-0 h-full flex flex-col border-r border-white/[0.07] bg-[#0b0b12]/90 backdrop-blur-xl select-none">
       {/* Navigation */}
-      <nav className="flex-1 px-3 py-2 space-y-1 overflow-y-auto">
+      <nav className="flex-1 px-3 pt-4 pb-2 space-y-1 overflow-y-auto">
         {NAV_ITEMS.map((item) => {
           const Icon = item.icon;
           const active = activeTab === item.id;

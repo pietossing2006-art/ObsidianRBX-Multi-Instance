@@ -14,12 +14,74 @@ pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const PUBLISHER: &str = "ObsidianRBX";
 pub const REPO_URL: &str = "https://github.com/pietossing2006-art/ObsidianRBX-Multi-Instance";
 pub const PAYLOAD_SHA256: &str = env!("OBSIDIAN_PAYLOAD_SHA256");
+pub const CLI_SHA256: &str = env!("OBSIDIAN_CLI_SHA256");
+pub const DLL_SHA256: &str = env!("OBSIDIAN_DLL_SHA256");
 pub const PAYLOAD_RAW_SIZE: &str = env!("OBSIDIAN_PAYLOAD_RAW_SIZE");
 pub const PAYLOAD_GZ_SIZE: &str = env!("OBSIDIAN_PAYLOAD_GZ_SIZE");
 pub const EMBEDDED_PAYLOAD_GZ: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/obsidian-rbx.exe.gz"));
+pub const EMBEDDED_CLI_GZ: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/obsidian-cli.exe.gz"));
+pub const EMBEDDED_DLL_GZ: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/obsidian_guard.dll.gz"));
 pub const EMBEDDED_ICON_ICO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/icon.ico"));
 pub const EMBEDDED_LOGO_PNG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/logo.png"));
+pub const EMBEDDED_ICON_32: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/icon-32.png"));
+pub const EMBEDDED_ICON_128: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/icon-128.png"));
+
+/// Synthesize a crisp 16-bit PCM 44.1 kHz two-note crystal chime WAV file in memory.
+fn synthesize_chime_wav(freq_a: f32, freq_b: f32, duration_ms: u32) -> Vec<u8> {
+    let sample_rate: u32 = 44_100;
+    let total_samples = ((sample_rate as u64 * duration_ms as u64) / 1000) as usize;
+    let split = total_samples / 3;
+    let data_bytes = (total_samples * 2) as u32;
+    let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&1u16.to_le_bytes()); // Mono
+    wav.extend_from_slice(&sample_rate.to_le_bytes());
+    wav.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_bytes.to_le_bytes());
+
+    for i in 0..total_samples {
+        let t = i as f32 / sample_rate as f32;
+        let (freq, local_t) = if i < split {
+            (freq_a, t)
+        } else {
+            (freq_b, (i - split) as f32 / sample_rate as f32)
+        };
+        let attack = (local_t * 140.0).min(1.0);
+        let decay = (-local_t * 9.5).exp();
+        let env = attack * decay * 0.22;
+        let sample = ((2.0 * std::f32::consts::PI * freq * local_t).sin()
+            + 0.35 * (2.0 * std::f32::consts::PI * freq * 2.0 * local_t).sin())
+            * env;
+        let pcm = (sample.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+        wav.extend_from_slice(&pcm.to_le_bytes());
+    }
+    wav
+}
+
+fn gunzip_and_verify(gz: &[u8], expected_sha: &str, label: &str) -> Result<Vec<u8>> {
+    let mut decoder = GzDecoder::new(gz);
+    let mut out = Vec::new();
+    decoder
+        .read_to_end(&mut out)
+        .with_context(|| format!("Failed to decompress embedded {label}"))?;
+    let actual = hex::encode(Sha256::digest(&out));
+    if actual != expected_sha {
+        bail!("{label} SHA-256 verification failed! Expected {expected_sha}, got {actual}");
+    }
+    Ok(out)
+}
 
 fn utc_now_iso() -> String {
     let secs = SystemTime::now()
@@ -162,15 +224,22 @@ pub fn execute_install(app: &AppHandle, opts: InstallOptions) -> Result<InstallS
         8,
         "Creating program directories",
         &format!("Target: {}", install_dir.display()),
-        &format!("[INIT] Creating full program tree under {}", install_dir.display()),
+        &format!("[INIT] Creating full ObsidianRBX Studio directory tree under {}", install_dir.display()),
     );
     let subdirs = [
         "backups",
+        "bin",
         "cache",
         "config",
+        "diagnostics",
+        "docs",
         "logs",
+        "native",
+        "profiles",
         "resources",
+        "sounds",
         "squads",
+        "themes",
         "updates",
         "vault",
     ];
@@ -180,52 +249,58 @@ pub fn execute_install(app: &AppHandle, opts: InstallOptions) -> Result<InstallS
         fs::create_dir_all(install_dir.join(sub))
             .with_context(|| format!("Failed to create subfolder `{sub}`"))?;
     }
-    std::thread::sleep(Duration::from_millis(140));
+    let _ = fs::create_dir_all(install_dir.join("cache").join("WebView2"));
+    std::thread::sleep(Duration::from_millis(120));
 
     emit_progress(
         app,
         22,
-        "Decompressing embedded payload",
-        "Unpacking gzip-compressed native Rust runtime...",
+        "Decompressing & verifying native modules",
+        "Unpacking ObsidianRBX.exe, bin\\obsidian-cli.exe, and native\\obsidian_guard.dll...",
         &format!(
-            "[UNPACK] Decompressing {:.2} MB compressed payload",
-            EMBEDDED_PAYLOAD_GZ.len() as f64 / 1_048_576.0
+            "[UNPACK] Decompressing {:.2} MB compressed native suite",
+            (EMBEDDED_PAYLOAD_GZ.len() + EMBEDDED_CLI_GZ.len() + EMBEDDED_DLL_GZ.len()) as f64 / 1_048_576.0
         ),
     );
-    let mut decoder = GzDecoder::new(EMBEDDED_PAYLOAD_GZ);
-    let mut exe_bytes = Vec::with_capacity(PAYLOAD_RAW_SIZE.parse().unwrap_or(7_500_000));
-    decoder
-        .read_to_end(&mut exe_bytes)
-        .context("Failed to decompress embedded ObsidianRBX payload")?;
+    let exe_bytes = gunzip_and_verify(EMBEDDED_PAYLOAD_GZ, PAYLOAD_SHA256, "ObsidianRBX.exe")?;
+    let cli_bytes = gunzip_and_verify(EMBEDDED_CLI_GZ, CLI_SHA256, "bin/obsidian-cli.exe")?;
+    let dll_bytes = gunzip_and_verify(EMBEDDED_DLL_GZ, DLL_SHA256, "native/obsidian_guard.dll")?;
 
     emit_progress(
         app,
         38,
-        "Verifying SHA-256 integrity",
-        &format!("Checking digest {}...", &PAYLOAD_SHA256[..16]),
-        &format!("[CRYPTO] Verifying SHA-256 == {}", PAYLOAD_SHA256),
+        "SHA-256 integrity confirmed",
+        &format!("Verified 3 native binaries ({}...) ", &PAYLOAD_SHA256[..12]),
+        &format!(
+            "[CRYPTO] Verified ObsidianRBX.exe ({}), obsidian-cli.exe ({}), obsidian_guard.dll ({})",
+            &PAYLOAD_SHA256[..10],
+            &CLI_SHA256[..10],
+            &DLL_SHA256[..10]
+        ),
     );
-    let actual_sha = hex::encode(Sha256::digest(&exe_bytes));
-    if actual_sha != PAYLOAD_SHA256 {
-        bail!("Payload SHA-256 verification failed! Expected {PAYLOAD_SHA256}, got {actual_sha}");
-    }
-    std::thread::sleep(Duration::from_millis(140));
+    std::thread::sleep(Duration::from_millis(120));
 
     let target_exe = install_dir.join("ObsidianRBX.exe");
+    let target_cli = install_dir.join("bin").join("obsidian-cli.exe");
+    let target_dll = install_dir.join("native").join("obsidian_guard.dll");
+
     emit_progress(
         app,
-        52,
-        "Installing ObsidianRBX.exe & uninstaller",
-        &format!("Stopping running instances & writing {:.2} MB native executable", exe_bytes.len() as f64 / 1_048_576.0),
-        &format!("[WRITE] Stopping any running ObsidianRBX.exe and deploying {}", target_exe.display()),
+        50,
+        "Installing native executables & guard DLL",
+        "Stopping running instances & writing ObsidianRBX.exe, CLI, DLL, and uninstaller...",
+        &format!("[WRITE] Stopping any running ObsidianRBX.exe and deploying native binaries to {}", install_dir.display()),
     );
     close_running_obsidian();
+
     let tmp_exe = install_dir.join("ObsidianRBX.exe.tmp");
     fs::write(&tmp_exe, &exe_bytes).context("Failed to write temporary executable")?;
     if let Err(e) = fs::rename(&tmp_exe, &target_exe) {
         let _ = fs::remove_file(&tmp_exe);
         bail!("Cannot overwrite ObsidianRBX.exe (close running ObsidianRBX first): {e}");
     }
+    fs::write(&target_cli, &cli_bytes).context("Failed to deploy bin/obsidian-cli.exe")?;
+    fs::write(&target_dll, &dll_bytes).context("Failed to deploy native/obsidian_guard.dll")?;
 
     // Deploy self as dedicated `uninstall.exe` (and remove legacy `Uninstall ObsidianRBX.exe`)
     let uninstaller_exe = install_dir.join("uninstall.exe");
@@ -239,37 +314,167 @@ pub fn execute_install(app: &AppHandle, opts: InstallOptions) -> Result<InstallS
         }
     }
 
-    // Deploy resources, default configuration templates, and installation manifest
+    // Track per-file SHA-256 hashes for `integrity-manifest.json`
+    let mut integrity_map = serde_json::Map::new();
+    integrity_map.insert(
+        "ObsidianRBX.exe".to_string(),
+        serde_json::Value::String(PAYLOAD_SHA256.to_string()),
+    );
+    integrity_map.insert(
+        "bin/obsidian-cli.exe".to_string(),
+        serde_json::Value::String(CLI_SHA256.to_string()),
+    );
+    integrity_map.insert(
+        "native/obsidian_guard.dll".to_string(),
+        serde_json::Value::String(DLL_SHA256.to_string()),
+    );
+    let mut record_file = |rel: &str, bytes: &[u8]| -> Result<()> {
+        let dest = install_dir.join(rel);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&dest, bytes).with_context(|| format!("Failed to write `{rel}`"))?;
+        integrity_map.insert(
+            rel.replace('\\', "/"),
+            serde_json::Value::String(hex::encode(Sha256::digest(bytes))),
+        );
+        Ok(())
+    };
+
+    // Deploy icons, Studio themes, audio chimes, window profiles, docs, and manifests
     emit_progress(
         app,
-        66,
-        "Deploying resources, presets & manifest",
-        "Writing resources/, config/, squads/, and app-manifest.json...",
-        "[DEPLOY] Writing resources/icon.ico, resources/logo.png, config templates & app-manifest.json",
+        64,
+        "Deploying themes, audio cues, profiles & docs",
+        "Writing resources/, themes/, sounds/, profiles/, docs/, and integrity-manifest.json...",
+        "[DEPLOY] Writing icons, 4 Studio themes, 3 WAV chimes, 3 window profiles & documentation",
     );
     let installed_at = utc_now_iso();
     let icon_path = install_dir.join("resources").join("icon.ico");
-    let logo_path = install_dir.join("resources").join("logo.png");
-    let readme_path = install_dir.join("resources").join("README.txt");
-    fs::write(&icon_path, EMBEDDED_ICON_ICO).context("Failed to write resources/icon.ico")?;
-    fs::write(&logo_path, EMBEDDED_LOGO_PNG).context("Failed to write resources/logo.png")?;
-    let readme_text = format!(
-        "ObsidianRBX v{APP_VERSION}\r\n\
-         Modern Native Roblox Multi-Instance & Account Manager\r\n\
+    record_file("resources/icon.ico", EMBEDDED_ICON_ICO)?;
+    record_file("resources/logo.png", EMBEDDED_LOGO_PNG)?;
+    record_file("resources/icon-32.png", EMBEDDED_ICON_32)?;
+    record_file("resources/icon-128.png", EMBEDDED_ICON_128)?;
+
+    // 4 real Studio themes loaded dynamically by ObsidianRBX.exe
+    let theme_files: [(&str, serde_json::Value); 4] = [
+        (
+            "themes/obsidian-amethyst.json",
+            serde_json::json!({
+                "id": "obsidian-amethyst",
+                "name": "Obsidian Amethyst",
+                "description": "Signature deep obsidian glass with royal violet & sapphire glow.",
+                "accentPrimary": "#7c3aed",
+                "accentSecondary": "#6366f1",
+                "accentGlow": "rgba(124, 58, 237, 0.18)",
+                "accentGlowSecondary": "rgba(14, 165, 233, 0.09)",
+                "surfaceBg": "#08080d"
+            }),
+        ),
+        (
+            "themes/midnight-cobalt.json",
+            serde_json::json!({
+                "id": "midnight-cobalt",
+                "name": "Midnight Cobalt",
+                "description": "Tactical deep sapphire and arctic cyan command telemetry palette.",
+                "accentPrimary": "#2563eb",
+                "accentSecondary": "#0ea5e9",
+                "accentGlow": "rgba(37, 99, 235, 0.20)",
+                "accentGlowSecondary": "rgba(6, 182, 212, 0.10)",
+                "surfaceBg": "#07090f"
+            }),
+        ),
+        (
+            "themes/emerald-matrix.json",
+            serde_json::json!({
+                "id": "emerald-matrix",
+                "name": "Emerald Matrix",
+                "description": "Stealth carbon console accented with crisp jade & teal telemetry.",
+                "accentPrimary": "#059669",
+                "accentSecondary": "#14b8a6",
+                "accentGlow": "rgba(16, 185, 129, 0.17)",
+                "accentGlowSecondary": "rgba(20, 184, 166, 0.09)",
+                "surfaceBg": "#070c0b"
+            }),
+        ),
+        (
+            "themes/crimson-carbon.json",
+            serde_json::json!({
+                "id": "crimson-carbon",
+                "name": "Crimson Carbon",
+                "description": "High-contrast obsidian slate with molten ruby & amber highlights.",
+                "accentPrimary": "#e11d48",
+                "accentSecondary": "#f97316",
+                "accentGlow": "rgba(225, 29, 72, 0.17)",
+                "accentGlowSecondary": "rgba(249, 115, 22, 0.08)",
+                "surfaceBg": "#0c080a"
+            }),
+        ),
+    ];
+    for (rel, val) in &theme_files {
+        let json = serde_json::to_string_pretty(val).unwrap_or_default();
+        record_file(rel, json.as_bytes())?;
+    }
+
+    // 3 real synthesized WAV audio notification chimes
+    let wav_launch = synthesize_chime_wav(587.33, 880.0, 220);
+    let wav_rejoin = synthesize_chime_wav(523.25, 783.99, 260);
+    let wav_alert = synthesize_chime_wav(440.0, 349.23, 280);
+    record_file("sounds/launch.wav", &wav_launch)?;
+    record_file("sounds/rejoin.wav", &wav_rejoin)?;
+    record_file("sounds/alert.wav", &wav_alert)?;
+
+    // 3 real window grid layout profiles
+    let profiles = [
+        (
+            "profiles/grid-2x2.json",
+            serde_json::json!({ "name": "2x2 Quad Grid", "columns": 2, "rows": 2, "paddingPx": 6 }),
+        ),
+        (
+            "profiles/grid-3x2.json",
+            serde_json::json!({ "name": "3x2 Six-Client Grid", "columns": 3, "rows": 2, "paddingPx": 6 }),
+        ),
+        (
+            "profiles/grid-4x2.json",
+            serde_json::json!({ "name": "4x2 Eight-Account Farm", "columns": 4, "rows": 2, "paddingPx": 4 }),
+        ),
+    ];
+    for (rel, val) in &profiles {
+        let json = serde_json::to_string_pretty(val).unwrap_or_default();
+        record_file(rel, json.as_bytes())?;
+    }
+
+    // Documentation files under docs/
+    let user_guide = format!(
+        "# ObsidianRBX Studio v{APP_VERSION} — User Guide\r\n\r\n\
          Repository: {REPO_URL}\r\n\r\n\
-         Program Directories:\r\n\
-           vault\\      - Encrypted account vault (DPAPI or Argon2id + XChaCha20-Poly1305)\r\n\
-           config\\     - Application settings, FastFlags templates & local API reference\r\n\
-           squads\\     - Saved Launch Squads, favorite games & recent games\r\n\
-           backups\\    - Automatic rotating vault backups\r\n\
-           logs\\       - Runtime, installer & Auto-Rejoin Watchdog logs\r\n\
-           updates\\    - Verified GitHub installer downloads & update history\r\n\
-           cache\\      - Local runtime cache\r\n\
-           resources\\  - Icons & documentation\r\n\r\n\
-         Default Global Hotkey:\r\n\
-           Ctrl+Shift+T - Auto-tile all active Roblox windows into a clean grid\r\n"
+         ## Keyboard Shortcuts\r\n\
+         - `Ctrl+K` — Open Command Palette (jump to accounts, launch squads, switch themes, run actions)\r\n\
+         - `Ctrl+Shift+T` — Global Windows hotkey to auto-tile all active Roblox windows\r\n\r\n\
+         ## Companion CLI (`bin\\obsidian-cli.exe`)\r\n\
+         - `obsidian-cli status` — Show installation details, native Guard DLL status & Roblox count\r\n\
+         - `obsidian-cli instances` — List running RobloxPlayerBeta.exe PIDs and memory usage\r\n\
+         - `obsidian-cli tile [cols]` — Auto-tile active Roblox windows from any terminal\r\n\
+         - `obsidian-cli doctor` — Verify SHA-256 integrity of every installed program file\r\n\
+         - `obsidian-cli open-dir` — Open the ObsidianRBX installation directory\r\n"
     );
-    let _ = fs::write(&readme_path, readme_text);
+    let api_guide = "# ObsidianRBX Local REST API Reference\r\n\r\n\
+         Bound strictly to `127.0.0.1` (default port `7963`) with mandatory `X-Obsidian-Token` header.\r\n\r\n\
+         ## Endpoints\r\n\
+         - `GET  /api/v1/health` — Verify server availability\r\n\
+         - `GET  /api/v1/accounts` — List vault accounts (requires `allowGetAccounts`)\r\n\
+         - `POST /api/v1/launch` — Launch selected accounts into a Place/Job/VIP\r\n\
+         - `GET  /api/v1/instances` — Inspect running Roblox processes\r\n";
+    let ff_guide = "# ObsidianRBX FastFlags & FPS Guide\r\n\r\n\
+         Curated presets live in `config\\fastflags-presets.json` and deploy directly to Roblox's\r\n\
+         `ClientSettings\\ClientAppSettings.json` without memory injection.\r\n";
+    let license_txt = format!(
+        "ObsidianRBX Studio v{APP_VERSION}\r\nCopyright (c) ObsidianRBX Contributors\r\nSource: {REPO_URL}\r\n"
+    );
+    record_file("docs/USER_GUIDE.md", user_guide.as_bytes())?;
+    record_file("docs/LOCAL_API_REFERENCE.md", api_guide.as_bytes())?;
+    record_file("docs/FASTFLAGS_GUIDE.md", ff_guide.as_bytes())?;
+    record_file("docs/LICENSE.txt", license_txt.as_bytes())?;
 
     // Curated FastFlags presets & Local API reference under config/
     let ff_presets = serde_json::json!({
@@ -280,10 +485,12 @@ pub fn execute_install(app: &AppHandle, opts: InstallOptions) -> Result<InstallS
             { "name": "Unlimited FPS", "maxFps": 9999, "flags": { "DFIntTaskSchedulerTargetFps": 9999 } }
         ]
     });
-    let _ = fs::write(
-        install_dir.join("config").join("fastflags-presets.json"),
-        serde_json::to_string_pretty(&ff_presets).unwrap_or_default(),
-    );
+    record_file(
+        "config/fastflags-presets.json",
+        serde_json::to_string_pretty(&ff_presets)
+            .unwrap_or_default()
+            .as_bytes(),
+    )?;
 
     let local_api_doc = serde_json::json!({
         "bind": "127.0.0.1",
@@ -296,10 +503,12 @@ pub fn execute_install(app: &AppHandle, opts: InstallOptions) -> Result<InstallS
             "GET /api/v1/instances"
         ]
     });
-    let _ = fs::write(
-        install_dir.join("config").join("local-api.json"),
-        serde_json::to_string_pretty(&local_api_doc).unwrap_or_default(),
-    );
+    record_file(
+        "config/local-api.json",
+        serde_json::to_string_pretty(&local_api_doc)
+            .unwrap_or_default()
+            .as_bytes(),
+    )?;
 
     // Seed empty JSON files only on fresh install (never overwrite user data on upgrade!)
     for rel in [
@@ -314,15 +523,31 @@ pub fn execute_install(app: &AppHandle, opts: InstallOptions) -> Result<InstallS
         }
     }
 
+    // Write integrity-manifest.json (verified by obsidian-cli doctor & System -> Integrity Scanner)
+    let integrity_doc = serde_json::json!({
+        "version": APP_VERSION,
+        "generatedAt": installed_at,
+        "algorithm": "SHA-256",
+        "files": integrity_map,
+    });
+    fs::write(
+        install_dir.join("integrity-manifest.json"),
+        serde_json::to_string_pretty(&integrity_doc).unwrap_or_default(),
+    )
+    .context("Failed to write integrity-manifest.json")?;
+
     // Write official app-manifest.json and install.lock
     let manifest = serde_json::json!({
         "appName": APP_NAME,
+        "edition": "Studio",
         "version": APP_VERSION,
         "publisher": PUBLISHER,
         "repository": REPO_URL,
         "installMode": "installed",
         "installDir": install_dir.to_string_lossy(),
         "executable": "ObsidianRBX.exe",
+        "cliExecutable": "bin/obsidian-cli.exe",
+        "guardDll": "native/obsidian_guard.dll",
         "uninstaller": "uninstall.exe",
         "executableSha256": PAYLOAD_SHA256,
         "installedAt": installed_at,
@@ -335,7 +560,7 @@ pub fn execute_install(app: &AppHandle, opts: InstallOptions) -> Result<InstallS
     .context("Failed to write app-manifest.json")?;
     let _ = fs::write(
         install_dir.join("install.lock"),
-        format!("mode=installed\nversion={APP_VERSION}\ninstalled_at={installed_at}\n"),
+        format!("mode=installed\nedition=studio\nversion={APP_VERSION}\ninstalled_at={installed_at}\n"),
     );
 
     // Append installation record to logs/install.log
@@ -346,12 +571,14 @@ pub fn execute_install(app: &AppHandle, opts: InstallOptions) -> Result<InstallS
     {
         let _ = writeln!(
             logf,
-            "[{installed_at}] Installed {APP_NAME} v{APP_VERSION} (sha256={}) to {}",
-            &PAYLOAD_SHA256[..16],
+            "[{installed_at}] Installed {APP_NAME} Studio v{APP_VERSION} (app={}, cli={}, dll={}) to {}",
+            &PAYLOAD_SHA256[..12],
+            &CLI_SHA256[..12],
+            &DLL_SHA256[..12],
             install_dir.display()
         );
     }
-    std::thread::sleep(Duration::from_millis(140));
+    std::thread::sleep(Duration::from_millis(120));
 
     // Create native Windows COM `.lnk` shortcuts
     let mut shortcuts_created = Vec::new();
@@ -518,13 +745,25 @@ pub fn execute_uninstall(app: &AppHandle, wipe_vault: bool) -> Result<UninstallS
         fs::remove_file(&app_exe).context("Close ObsidianRBX before uninstalling")?;
         removed.push("ObsidianRBX.exe".to_string());
     }
-    for file_name in ["app-manifest.json", "install.lock"] {
+    for file_name in ["app-manifest.json", "integrity-manifest.json", "install.lock"] {
         let p = target_dir.join(file_name);
         if p.exists() {
             let _ = fs::remove_file(&p);
         }
     }
-    for dir_name in ["resources", "cache", "updates", "logs"] {
+    for dir_name in [
+        "bin",
+        "native",
+        "resources",
+        "themes",
+        "sounds",
+        "profiles",
+        "docs",
+        "diagnostics",
+        "cache",
+        "updates",
+        "logs",
+    ] {
         let d = target_dir.join(dir_name);
         if d.exists() && fs::remove_dir_all(&d).is_ok() {
             removed.push(format!("{dir_name}\\"));

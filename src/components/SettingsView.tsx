@@ -10,11 +10,14 @@ import {
   Power,
   Keyboard,
   ShieldCheck,
+  Palette,
+  Volume2,
 } from "lucide-react";
 import { api } from "../api";
 import type {
   AppSettings,
   SystemProtectionStatus,
+  ThemeDescriptor,
   UpdateCheckResult,
   VaultMode,
   VaultStatus,
@@ -24,10 +27,12 @@ import { UpdateOrbitSvg } from "./ObsidianIcons";
 interface Props {
   appVersion: string;
   settings: AppSettings;
+  themes: ThemeDescriptor[];
   vaultStatus: VaultStatus | null;
   protection: SystemProtectionStatus | null;
   lastUpdateCheck: UpdateCheckResult | null;
   onSaveSettings: (s: AppSettings) => Promise<void>;
+  onQuickSelectTheme: (themeId: string) => Promise<void>;
   onVaultStatusChanged: (v: VaultStatus) => void;
   onOpenRamImporter: () => void;
   onCheckUpdates: () => Promise<UpdateCheckResult | null>;
@@ -38,10 +43,12 @@ interface Props {
 export const SettingsView: React.FC<Props> = ({
   appVersion,
   settings,
+  themes,
   vaultStatus,
   protection,
   lastUpdateCheck,
   onSaveSettings,
+  onQuickSelectTheme,
   onVaultStatusChanged,
   onOpenRamImporter,
   onCheckUpdates,
@@ -464,6 +471,77 @@ export const SettingsView: React.FC<Props> = ({
                 className="obsidian-input w-full rounded-xl px-3 py-2 text-xs font-mono"
               />
             </div>
+          </div>
+        </div>
+
+        {/* Studio Theme & Audio Feedback */}
+        <div className="pt-3 border-t border-white/[0.06] space-y-3">
+          <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-zinc-500">
+            <Palette className="w-3.5 h-3.5 text-violet-400" />
+            Studio Appearance & Audio Cues
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
+            {themes.map((th) => {
+              const active = (draft.themeId || "obsidian-amethyst") === th.id;
+              return (
+                <button
+                  key={th.id}
+                  type="button"
+                  onClick={() => {
+                    setDraft({ ...draft, themeId: th.id });
+                    onQuickSelectTheme(th.id);
+                  }}
+                  className={`p-3.5 rounded-xl border text-left transition space-y-2 ${
+                    active
+                      ? "bg-white/[0.08] border-white/35 shadow-lg"
+                      : "bg-white/[0.02] border-white/[0.07] hover:border-white/20"
+                  }`}
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold text-white">{th.name}</span>
+                    <div className="flex items-center gap-1">
+                      <span
+                        className="w-3 h-3 rounded-full border border-white/25"
+                        style={{ backgroundColor: th.accentPrimary }}
+                      />
+                      <span
+                        className="w-3 h-3 rounded-full border border-white/25"
+                        style={{ backgroundColor: th.accentSecondary }}
+                      />
+                    </div>
+                  </div>
+                  <div className="text-[10.5px] text-zinc-400 leading-snug">{th.description}</div>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 p-3.5 rounded-xl bg-white/[0.025] border border-white/[0.06]">
+            <label className="flex items-start gap-3 cursor-pointer flex-1">
+              <input
+                type="checkbox"
+                checked={draft.enableSoundEffects}
+                onChange={(e) =>
+                  setDraft({ ...draft, enableSoundEffects: e.target.checked })
+                }
+                className="mt-0.5 accent-violet-500"
+              />
+              <div>
+                <div className="text-xs font-semibold text-white">Native Audio Notification Chimes</div>
+                <div className="text-[11px] text-zinc-400">
+                  Plays subtle chimes from <code>sounds\</code> when launching squads or when Watchdog auto-rejoins a session.
+                </div>
+              </div>
+            </label>
+            <button
+              type="button"
+              onClick={() => api.playUiSound("launch")}
+              className="btn-secondary rounded-lg px-3 py-1.5 text-xs font-medium flex items-center gap-1.5"
+            >
+              <Volume2 className="w-3.5 h-3.5 text-sky-300" />
+              Test Chime
+            </button>
           </div>
         </div>
 

@@ -5,6 +5,7 @@ pub mod local_api;
 pub mod login_webview;
 pub mod models;
 pub mod roblox_api;
+pub mod system_suite;
 pub mod tray;
 pub mod updater;
 pub mod vault;
@@ -13,7 +14,7 @@ pub mod win32;
 
 use commands::AppState;
 use std::sync::Arc;
-use tauri::WindowEvent;
+use tauri::{window::Color, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -70,13 +71,38 @@ pub fn run() {
         })
         .setup(move |app| {
             let handle = app.handle().clone();
+            let (startup_settings, webview_cache_dir) = {
+                let vault = boot_state.vault.blocking_lock();
+                (
+                    vault.settings(),
+                    vault.layout().cache_dir.join("WebView2"),
+                )
+            };
+            let _ = std::fs::create_dir_all(&webview_cache_dir);
+
+            // Create frameless 1480x920 Studio main window backed by dedicated <install_dir>/cache/WebView2
+            let mut win_builder =
+                WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+                    .title("ObsidianRBX")
+                    .inner_size(1480.0, 920.0)
+                    .min_inner_size(1120.0, 720.0)
+                    .center()
+                    .resizable(true)
+                    .decorations(false)
+                    .background_color(Color(9, 9, 13, 255))
+                    .data_directory(webview_cache_dir);
+
+            if let Some(icon) = app.default_window_icon().cloned() {
+                win_builder = win_builder.icon(icon)?;
+            }
+            win_builder.build()?;
+
             let tray_state = Arc::clone(&boot_state);
             if let Err(e) = tray::setup_system_tray(&handle, Arc::clone(&tray_state)) {
                 tracing::warn!("System tray setup warning: {e}");
             }
 
-            // Read startup settings on the main thread so global hotkey registers cleanly on Windows
-            let startup_settings = boot_state.vault.blocking_lock().settings();
+            // Register global hotkey on the main thread
             if let Err(e) = tray::sync_global_tile_hotkey(
                 &handle,
                 Arc::clone(&boot_state),
@@ -175,6 +201,14 @@ pub fn run() {
             commands::clear_watchdog_sessions,
             commands::force_rejoin_session,
             commands::quit_application,
+            // System Suite, Native DLL Telemetry, Themes & Diagnostics
+            commands::get_system_telemetry,
+            commands::list_themes,
+            commands::read_system_log,
+            commands::verify_install_integrity,
+            commands::export_diagnostics_bundle,
+            commands::open_program_folder,
+            commands::play_ui_sound,
         ])
         .run(tauri::generate_context!())
         .expect("error while running ObsidianRBX");

@@ -3,12 +3,14 @@ use crate::fastflags;
 use crate::local_api::LocalApiHandle;
 use crate::login_webview;
 use crate::models::{
-    Account, AccountView, AppSettings, FastFlagsState, FavoriteGame, GameSearchItem, ImportResult,
-    LaunchOutcome, LaunchRequest, LaunchSquad, LocalApiConfig, LocalApiStatus, RecentGame,
-    RunningInstance, ServerPageResponse, SystemProtectionStatus, UpdateCheckResult, VaultMode,
-    VaultStatus, WatchdogStatusSnapshot,
+    Account, AccountView, AppSettings, DiagnosticsExportResult, FastFlagsState, FavoriteGame,
+    GameSearchItem, ImportResult, IntegrityReport, LaunchOutcome, LaunchRequest, LaunchSquad,
+    LocalApiConfig, LocalApiStatus, LogFileContent, RecentGame, RunningInstance,
+    ServerPageResponse, SystemProtectionStatus, SystemTelemetrySnapshot, ThemeDescriptor,
+    UpdateCheckResult, VaultMode, VaultStatus, WatchdogStatusSnapshot,
 };
 use crate::roblox_api::RobloxClient;
+use crate::system_suite;
 use crate::tray;
 use crate::updater;
 use crate::vault::{generate_browser_tracker_id, VaultManager};
@@ -762,6 +764,14 @@ pub async fn execute_launch_internal(
                 });
             }
         }
+    }
+
+    if settings.enable_sound_effects && outcomes.iter().any(|o| o.success) {
+        let layout = state.vault.lock().await.layout().clone();
+        system_suite::play_sound_cue(
+            &layout,
+            if is_watchdog_relaunch { "rejoin" } else { "launch" },
+        );
     }
 
     // Record recent game
@@ -1542,5 +1552,81 @@ pub async fn force_rejoin_session(
 #[tauri::command]
 pub async fn quit_application(app: AppHandle) -> Result<(), String> {
     app.exit(0);
+    Ok(())
+}
+
+// ---------- System Suite, Native DLL Telemetry, Themes & Diagnostics ----------
+
+#[tauri::command]
+pub async fn get_system_telemetry(
+    state: State<'_, Arc<AppState>>,
+) -> Result<SystemTelemetrySnapshot, String> {
+    let layout = state.vault.lock().await.layout().clone();
+    tokio::task::spawn_blocking(move || system_suite::collect_telemetry(&layout))
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn list_themes(state: State<'_, Arc<AppState>>) -> Result<Vec<ThemeDescriptor>, String> {
+    let layout = state.vault.lock().await.layout().clone();
+    Ok(system_suite::list_themes(&layout))
+}
+
+#[tauri::command]
+pub async fn read_system_log(
+    state: State<'_, Arc<AppState>>,
+    name: String,
+    max_lines: Option<usize>,
+) -> Result<LogFileContent, String> {
+    let layout = state.vault.lock().await.layout().clone();
+    system_suite::read_log_file(&layout, &name, max_lines.unwrap_or(150)).map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn verify_install_integrity(
+    state: State<'_, Arc<AppState>>,
+) -> Result<IntegrityReport, String> {
+    let layout = state.vault.lock().await.layout().clone();
+    tokio::task::spawn_blocking(move || system_suite::verify_integrity(&layout))
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn export_diagnostics_bundle(
+    state: State<'_, Arc<AppState>>,
+) -> Result<DiagnosticsExportResult, String> {
+    let (layout, settings) = {
+        let vault = state.vault.lock().await;
+        (vault.layout().clone(), vault.settings())
+    };
+    tokio::task::spawn_blocking(move || system_suite::export_diagnostics(&layout, &settings))
+        .await
+        .map_err(err_str)?
+        .map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn open_program_folder(
+    state: State<'_, Arc<AppState>>,
+    subfolder: Option<String>,
+) -> Result<String, String> {
+    let layout = state.vault.lock().await.layout().clone();
+    system_suite::open_program_folder(&layout, subfolder.as_deref()).map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn play_ui_sound(
+    state: State<'_, Arc<AppState>>,
+    cue: String,
+) -> Result<(), String> {
+    let (layout, enabled) = {
+        let vault = state.vault.lock().await;
+        (vault.layout().clone(), vault.settings().enable_sound_effects)
+    };
+    if enabled {
+        system_suite::play_sound_cue(&layout, &cue);
+    }
     Ok(())
 }
