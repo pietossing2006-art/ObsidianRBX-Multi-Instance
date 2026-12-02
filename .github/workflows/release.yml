@@ -1,0 +1,63 @@
+name: Release ObsidianRBX
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run Rust tests
+        working-directory: src-tauri
+        run: cargo test
+
+      - name: Install & Build ObsidianRBX main binary
+        run: |
+          npm ci
+          npx tauri build --no-bundle
+
+      - name: Install & Build ObsidianRBX-Setup installer
+        working-directory: installer
+        run: |
+          npm ci
+          npx tauri build --no-bundle
+
+      - name: Prepare Release Artifacts & Checksums
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release-artifacts | Out-Null
+          Copy-Item "src-tauri/target/release/obsidian-rbx.exe" "release-artifacts/ObsidianRBX.exe"
+          Copy-Item "installer/src-tauri/target/release/obsidian-rbx-setup.exe" "release-artifacts/ObsidianRBX-Setup.exe"
+
+          $hSetup = (Get-FileHash "release-artifacts/ObsidianRBX-Setup.exe" -Algorithm SHA256).Hash.ToLower()
+          $hApp   = (Get-FileHash "release-artifacts/ObsidianRBX.exe" -Algorithm SHA256).Hash.ToLower()
+          @"
+          $hSetup  ObsidianRBX-Setup.exe
+          $hApp  ObsidianRBX.exe
+          "@ | Set-Content -Path "release-artifacts/SHA256SUMS.txt" -Encoding UTF8
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-artifacts/ObsidianRBX-Setup.exe
+            release-artifacts/ObsidianRBX.exe
+            release-artifacts/SHA256SUMS.txt

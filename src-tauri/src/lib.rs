@@ -98,10 +98,10 @@ pub fn run() {
             commands::get_local_api_status,
             commands::regenerate_local_api_token,
             commands::configure_local_api,
-            // Auto-Updater
+            // GitHub Auto-Updater
             commands::check_for_updates,
+            commands::skip_update_version,
             commands::download_and_install_update,
-            commands::apply_local_update_package,
         ])
         .run(tauri::generate_context!())
         .expect("error while running ObsidianRBX");

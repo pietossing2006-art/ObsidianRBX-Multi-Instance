@@ -1,5 +1,4 @@
 import React, { useState } from "react";
-import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   Shield,
   Save,
@@ -8,7 +7,6 @@ import {
   Download,
   CheckCircle2,
   RefreshCw,
-  FolderOpen,
 } from "lucide-react";
 import { api } from "../api";
 import type {
@@ -21,6 +19,7 @@ import type {
 import { UpdateOrbitSvg } from "./ObsidianIcons";
 
 interface Props {
+  appVersion: string;
   settings: AppSettings;
   vaultStatus: VaultStatus | null;
   protection: SystemProtectionStatus | null;
@@ -28,12 +27,13 @@ interface Props {
   onSaveSettings: (s: AppSettings) => Promise<void>;
   onVaultStatusChanged: (v: VaultStatus) => void;
   onOpenRamImporter: () => void;
-  onCheckUpdates: (sourceOverride?: string) => Promise<UpdateCheckResult | null>;
+  onCheckUpdates: () => Promise<UpdateCheckResult | null>;
   onOpenUpdateModal: () => void;
   onToast: (kind: "success" | "error" | "info", title: string, detail?: string) => void;
 }
 
 export const SettingsView: React.FC<Props> = ({
+  appVersion,
   settings,
   vaultStatus,
   protection,
@@ -54,42 +54,17 @@ export const SettingsView: React.FC<Props> = ({
   const handleCheckUpdateNow = async () => {
     setCheckingUpdate(true);
     try {
-      // Save updateSource first if modified
-      if (
-        draft.updateSource !== settings.updateSource ||
-        draft.updateChannel !== settings.updateChannel ||
-        draft.autoCheckUpdates !== settings.autoCheckUpdates
-      ) {
+      if (draft.updateChannel !== settings.updateChannel) {
         await onSaveSettings(draft);
       }
-      const res = await onCheckUpdates(draft.updateSource);
+      const res = await onCheckUpdates();
       if (res?.updateAvailable) {
         onOpenUpdateModal();
       } else if (res?.status === "up_to_date") {
-        onToast("success", "Up to Date", res.message ?? "Running the latest ObsidianRBX version.");
-      } else if (res?.status === "not_configured") {
-        onToast("info", "Update Source Needed", res.message ?? undefined);
+        onToast("success", "Up to Date", res.message ?? "Running the latest GitHub release.");
       }
     } finally {
       setCheckingUpdate(false);
-    }
-  };
-
-  const handleInstallLocalPackage = async () => {
-    const picked = await openDialog({
-      multiple: false,
-      title: "Select Local ObsidianRBX Update (.exe)",
-      filters: [{ name: "ObsidianRBX Executable", extensions: ["exe"] }],
-    });
-    if (typeof picked === "string") {
-      setBusy(true);
-      try {
-        await api.applyLocalUpdatePackage(picked);
-      } catch (err) {
-        onToast("error", "Local update failed", String(err));
-      } finally {
-        setBusy(false);
-      }
     }
   };
 
@@ -349,60 +324,44 @@ export const SettingsView: React.FC<Props> = ({
         </div>
       </div>
 
-      {/* Software Updates & Auto-Updater */}
+      {/* GitHub Auto-Updater */}
       <div className="glass-panel rounded-2xl p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
             <UpdateOrbitSvg className="w-5 h-5 text-sky-300" />
             <div>
               <div className="text-sm font-semibold text-white">
-                Auto-Updater & Release Feed
+                GitHub Auto-Updater
               </div>
               <div className="text-xs text-zinc-400">
-                Supports GitHub Releases (<code className="text-zinc-300">owner/repo</code>) or a custom HTTPS{" "}
-                <code className="text-zinc-300">latest.json</code> manifest with SHA-256 verification.
+                Locked to official GitHub Releases:{" "}
+                <code className="text-violet-300">pietossing2006-art/ObsidianRBX-Multi-Instance</code>
               </div>
             </div>
           </div>
           <span className="text-xs px-2.5 py-1 rounded-full bg-violet-500/15 text-violet-200 border border-violet-400/25 font-mono">
-            Current: v{lastUpdateCheck?.currentVersion ?? "1.0.0"}
+            Current: v{lastUpdateCheck?.currentVersion ?? appVersion}
           </span>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-          <div className="md:col-span-2">
-            <label className="block text-[11px] text-zinc-400 mb-1">
-              Update Source (GitHub <code className="text-zinc-300">owner/repo</code> or HTTPS JSON Manifest)
-            </label>
-            <input
-              value={draft.updateSource}
-              onChange={(e) => setDraft({ ...draft, updateSource: e.target.value })}
-              placeholder="e.g. yourname/ObsidianRBX or https://example.com/latest.json"
-              className="obsidian-input w-full rounded-xl px-3.5 py-2 text-xs font-mono"
-            />
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="inline-flex items-center gap-2 text-xs text-emerald-300 bg-emerald-500/10 border border-emerald-400/20 rounded-xl px-3 py-1.5">
+            <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+            <span>Auto-check and update popup on launch is always enabled</span>
           </div>
-          <div>
-            <label className="block text-[11px] text-zinc-400 mb-1">Release Channel</label>
+
+          <div className="flex items-center gap-2">
+            <label className="text-xs text-zinc-400">Channel:</label>
             <select
               value={draft.updateChannel}
               onChange={(e) => setDraft({ ...draft, updateChannel: e.target.value })}
-              className="obsidian-input w-full rounded-xl px-3 py-2 text-xs"
+              className="obsidian-input rounded-xl px-3 py-1.5 text-xs"
             >
               <option value="stable" className="bg-[#12121b]">Stable Releases</option>
               <option value="prerelease" className="bg-[#12121b]">Stable + Pre-releases</option>
             </select>
           </div>
         </div>
-
-        <label className="flex items-center gap-2.5 text-xs text-zinc-300 cursor-pointer">
-          <input
-            type="checkbox"
-            checked={draft.autoCheckUpdates}
-            onChange={(e) => setDraft({ ...draft, autoCheckUpdates: e.target.checked })}
-            className="accent-violet-500"
-          />
-          Automatically check for updates when ObsidianRBX launches
-        </label>
 
         {lastUpdateCheck && (
           <div
@@ -425,7 +384,7 @@ export const SettingsView: React.FC<Props> = ({
           </div>
         )}
 
-        <div className="flex flex-wrap items-center gap-2.5">
+        <div>
           <button
             type="button"
             onClick={handleCheckUpdateNow}
@@ -433,16 +392,7 @@ export const SettingsView: React.FC<Props> = ({
             className="btn-primary rounded-xl px-4 py-2 text-xs font-semibold flex items-center gap-1.5"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${checkingUpdate ? "animate-spin" : ""}`} />
-            {checkingUpdate ? "Checking Feed..." : "Check for Updates"}
-          </button>
-          <button
-            type="button"
-            onClick={handleInstallLocalPackage}
-            disabled={busy}
-            className="btn-secondary rounded-xl px-4 py-2 text-xs font-medium flex items-center gap-1.5"
-          >
-            <FolderOpen className="w-3.5 h-3.5 text-violet-300" />
-            Apply Local Update (.exe)
+            {checkingUpdate ? "Checking GitHub..." : "Check GitHub for Updates"}
           </button>
         </div>
       </div>

@@ -325,12 +325,10 @@ pub struct AppSettings {
     pub shuffle_lowest: bool,
     pub shuffle_page_count: u32,
     pub local_api: LocalApiConfig,
-    #[serde(default = "default_true")]
-    pub auto_check_updates: bool,
-    #[serde(default)]
-    pub update_source: String,
     #[serde(default = "default_update_channel")]
     pub update_channel: String,
+    #[serde(default)]
+    pub skipped_update_version: Option<String>,
 }
 
 fn default_update_channel() -> String {
@@ -357,9 +355,8 @@ impl Default for AppSettings {
             shuffle_lowest: false,
             shuffle_page_count: 5,
             local_api: LocalApiConfig::default(),
-            auto_check_updates: true,
-            update_source: String::new(),
             update_channel: "stable".to_string(),
+            skipped_update_version: None,
         }
     }
 }

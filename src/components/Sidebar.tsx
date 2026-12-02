@@ -17,6 +17,7 @@ import { ObsidianLogoSvg, UpdateOrbitSvg } from "./ObsidianIcons";
 interface Props {
   activeTab: NavTab;
   onSelectTab: (tab: NavTab) => void;
+  appVersion: string;
   accountCount: number;
   runningCount: number;
   apiRunning: boolean;
@@ -39,6 +40,7 @@ const NAV_ITEMS: { id: NavTab; label: string; icon: React.FC<{ className?: strin
 export const Sidebar: React.FC<Props> = ({
   activeTab,
   onSelectTab,
+  appVersion,
   accountCount,
   runningCount,
   apiRunning,
@@ -59,7 +61,7 @@ export const Sidebar: React.FC<Props> = ({
             ObsidianRBX
           </div>
           <div className="text-[11px] text-zinc-500 font-medium">
-            v1.0.0 Native Suite
+            v{appVersion} Native Suite
           </div>
         </div>
       </div>

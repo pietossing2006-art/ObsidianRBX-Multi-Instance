@@ -19,6 +19,8 @@ installer/src-tauri/target/
 *.pdb
 *.msi
 *.nsis
+release-out/
+release-artifacts/
 
 # Vault, credentials, backups & user runtime data (NEVER commit)
 *.orb

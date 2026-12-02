@@ -1254,19 +1254,28 @@ pub async fn configure_local_api(
     Ok(api.status(saved_cfg))
 }
 
-// ---------- Auto-Updater ----------
+// ---------- GitHub Auto-Updater ----------
 
 #[tauri::command]
 pub async fn check_for_updates(
     state: State<'_, Arc<AppState>>,
-    source_override: Option<String>,
 ) -> Result<UpdateCheckResult, String> {
     let settings = state.vault.lock().await.settings();
-    let source = source_override.unwrap_or(settings.update_source);
     let include_pre = settings.update_channel.eq_ignore_ascii_case("prerelease");
-    updater::check_for_updates(&source, include_pre)
+    updater::check_github_updates(include_pre)
         .await
         .map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn skip_update_version(
+    state: State<'_, Arc<AppState>>,
+    version: Option<String>,
+) -> Result<AppSettings, String> {
+    let mut vault = state.vault.lock().await;
+    let mut s = vault.settings();
+    s.skipped_update_version = version;
+    vault.save_settings(s).map_err(err_str)
 }
 
 #[tauri::command]
@@ -1277,7 +1286,7 @@ pub async fn download_and_install_update(
     asset_kind: String,
     expected_sha256: Option<String>,
 ) -> Result<String, String> {
-    updater::download_and_apply_update(
+    updater::download_and_apply_github_update(
         &app,
         &download_url,
         asset_name.as_deref(),
@@ -1286,18 +1295,4 @@ pub async fn download_and_install_update(
     )
     .await
     .map_err(err_str)
-}
-
-#[tauri::command]
-pub async fn apply_local_update_package(
-    app: AppHandle,
-    file_path: String,
-) -> Result<String, String> {
-    let p = std::path::PathBuf::from(&file_path);
-    let kind = if file_path.to_lowercase().contains("setup") {
-        "installer"
-    } else {
-        "portable"
-    };
-    updater::apply_verified_binary(&app, &p, kind).map_err(err_str)
 }

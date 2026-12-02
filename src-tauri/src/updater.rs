@@ -1,7 +1,6 @@
 use crate::models::{UpdateCheckResult, UpdateProgressEvent};
 use anyhow::{anyhow, bail, Context, Result};
 use reqwest::{header, Client};
-use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
@@ -12,6 +11,9 @@ use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const GITHUB_REPO: &str = "pietossing2006-art/ObsidianRBX-Multi-Instance";
+const ALLOWED_RELEASE_PREFIX: &str =
+    "https://github.com/pietossing2006-art/ObsidianRBX-Multi-Instance/releases/download/";
 
 /// Remove leftover `.old` executable left behind by a previous atomic portable self-update.
 pub fn cleanup_previous_update_artifacts() {
@@ -64,81 +66,36 @@ pub fn is_newer_version(current: &str, candidate: &str) -> bool {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CustomManifest {
-    version: String,
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    notes: Option<String>,
-    #[serde(default)]
-    published_at: Option<String>,
-    download_url: String,
-    #[serde(default)]
-    asset_name: Option<String>,
-    #[serde(default)]
-    kind: Option<String>,
-    #[serde(default)]
-    size: Option<u64>,
-    #[serde(default)]
-    sha256: Option<String>,
-    #[serde(default)]
-    release_page_url: Option<String>,
-}
-
 fn build_http_client() -> Result<Client> {
     Client::builder()
         .user_agent(format!("ObsidianRBX-Updater/{CURRENT_VERSION}"))
         .timeout(Duration::from_secs(30))
         .build()
-        .context("Failed to create updater HTTP client")
+        .context("Failed to create GitHub updater HTTP client")
 }
 
-/// Normalize user-entered update source into either a GitHub repo (`owner/repo`) or direct JSON manifest URL.
-enum UpdateFeed {
-    GitHubRepo(String),
-    JsonManifest(String),
-}
+/// Check official GitHub Releases (`pietossing2006-art/ObsidianRBX-Multi-Instance`) for newer versions.
+pub async fn check_github_updates(include_prerelease: bool) -> Result<UpdateCheckResult> {
+    let http = build_http_client()?;
+    let api_url = if include_prerelease {
+        format!("https://api.github.com/repos/{GITHUB_REPO}/releases?per_page=5")
+    } else {
+        format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest")
+    };
 
-fn parse_update_feed(raw: &str) -> Result<UpdateFeed> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        bail!("Update source is empty");
-    }
-    if trimmed.starts_with("https://github.com/") || trimmed.starts_with("http://github.com/") {
-        let stripped = trimmed
-            .trim_start_matches("https://github.com/")
-            .trim_start_matches("http://github.com/")
-            .trim_end_matches('/')
-            .trim_end_matches(".git");
-        let parts: Vec<&str> = stripped.split('/').collect();
-        if parts.len() >= 2 {
-            return Ok(UpdateFeed::GitHubRepo(format!("{}/{}", parts[0], parts[1])));
-        }
-    }
-    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
-        return Ok(UpdateFeed::JsonManifest(trimmed.to_string()));
-    }
-    // Plain `owner/repo`
-    let parts: Vec<&str> = trimmed.split('/').collect();
-    if parts.len() == 2 && !parts[0].is_empty() && !parts[1].is_empty() {
-        return Ok(UpdateFeed::GitHubRepo(format!("{}/{}", parts[0], parts[1])));
-    }
-    bail!("Enter a GitHub repository (`owner/repo`) or a direct HTTPS `latest.json` manifest URL")
-}
+    let resp = http
+        .get(&api_url)
+        .header(header::ACCEPT, "application/vnd.github+json")
+        .send()
+        .await
+        .context("Failed to reach GitHub Releases API")?;
 
-/// Check GitHub Releases or a custom JSON manifest for newer ObsidianRBX versions.
-pub async fn check_for_updates(
-    source: &str,
-    include_prerelease: bool,
-) -> Result<UpdateCheckResult> {
-    if source.trim().is_empty() {
+    if resp.status().as_u16() == 404 {
         return Ok(UpdateCheckResult {
             current_version: CURRENT_VERSION.to_string(),
-            latest_version: None,
+            latest_version: Some(CURRENT_VERSION.to_string()),
             update_available: false,
-            status: "not_configured".to_string(),
+            status: "up_to_date".to_string(),
             release_name: None,
             release_notes: None,
             published_at: None,
@@ -147,90 +104,15 @@ pub async fn check_for_updates(
             asset_kind: None,
             asset_size: None,
             expected_sha256: None,
-            release_page_url: None,
-            message: Some(
-                "Configure a GitHub repo (owner/repo) or custom latest.json URL in Settings to enable automatic updates.".into(),
-            ),
+            release_page_url: Some(format!("https://github.com/{GITHUB_REPO}/releases")),
+            message: Some(format!(
+                "No GitHub releases published yet (current: v{CURRENT_VERSION})."
+            )),
         });
     }
 
-    let feed = parse_update_feed(source)?;
-    let http = build_http_client()?;
-
-    match feed {
-        UpdateFeed::JsonManifest(url) => check_json_manifest(&http, &url).await,
-        UpdateFeed::GitHubRepo(repo) => check_github_release(&http, &repo, include_prerelease).await,
-    }
-}
-
-async fn check_json_manifest(http: &Client, url: &str) -> Result<UpdateCheckResult> {
-    let resp = http
-        .get(url)
-        .send()
-        .await
-        .with_context(|| format!("Failed to reach update manifest `{url}`"))?;
     if !resp.status().is_success() {
-        bail!("Update manifest returned HTTP {}", resp.status().as_u16());
-    }
-    let m: CustomManifest = resp.json().await.context("Invalid update manifest JSON")?;
-    let newer = is_newer_version(CURRENT_VERSION, &m.version);
-    let inferred_kind = m.kind.unwrap_or_else(|| {
-        if m.download_url.to_lowercase().contains("setup") {
-            "installer".to_string()
-        } else {
-            "portable".to_string()
-        }
-    });
-
-    Ok(UpdateCheckResult {
-        current_version: CURRENT_VERSION.to_string(),
-        latest_version: Some(m.version.clone()),
-        update_available: newer,
-        status: if newer {
-            "update_available".to_string()
-        } else {
-            "up_to_date".to_string()
-        },
-        release_name: m.name.or_else(|| Some(format!("ObsidianRBX v{}", m.version))),
-        release_notes: m.notes,
-        published_at: m.published_at,
-        download_url: Some(m.download_url),
-        asset_name: m.asset_name,
-        asset_kind: Some(inferred_kind),
-        asset_size: m.size,
-        expected_sha256: m.sha256.map(|s| s.trim().to_lowercase()),
-        release_page_url: m.release_page_url,
-        message: if newer {
-            Some(format!("Version {} is ready to install.", m.version))
-        } else {
-            Some(format!("You are running the latest version (v{CURRENT_VERSION})."))
-        },
-    })
-}
-
-async fn check_github_release(
-    http: &Client,
-    repo: &str,
-    include_prerelease: bool,
-) -> Result<UpdateCheckResult> {
-    let api_url = if include_prerelease {
-        format!("https://api.github.com/repos/{repo}/releases?per_page=5")
-    } else {
-        format!("https://api.github.com/repos/{repo}/releases/latest")
-    };
-
-    let resp = http
-        .get(&api_url)
-        .header(header::ACCEPT, "application/vnd.github+json")
-        .send()
-        .await
-        .with_context(|| format!("Failed to reach GitHub Releases API for `{repo}`"))?;
-
-    if !resp.status().is_success() {
-        bail!(
-            "GitHub Releases API returned HTTP {} for `{repo}`",
-            resp.status().as_u16()
-        );
+        bail!("GitHub Releases API returned HTTP {}", resp.status().as_u16());
     }
 
     let raw_json: Value = resp.json().await?;
@@ -239,14 +121,14 @@ async fn check_github_release(
             .as_array()
             .and_then(|arr| arr.iter().find(|r| !r["draft"].as_bool().unwrap_or(false)))
             .cloned()
-            .ok_or_else(|| anyhow!("No published releases found for `{repo}`"))?
+            .ok_or_else(|| anyhow!("No published GitHub releases found"))?
     } else {
         raw_json
     };
 
     let tag = release["tag_name"]
         .as_str()
-        .ok_or_else(|| anyhow!("Release missing tag_name"))?
+        .ok_or_else(|| anyhow!("GitHub release missing tag_name"))?
         .to_string();
     let latest_clean = tag.trim_start_matches(['v', 'V']).to_string();
     let newer = is_newer_version(CURRENT_VERSION, &tag);
@@ -279,21 +161,28 @@ async fn check_github_release(
         }
     });
 
-    // Optional SHA-256 verification lookup from SHA256SUMS.txt or <asset>.sha256
-    let mut expected_sha256: Option<String> = None;
-    if let Some(target_name) = asset_name.as_deref() {
-        let checksum_asset = assets.iter().find(|a| {
-            let n = a["name"].as_str().unwrap_or("").to_lowercase();
-            n == format!("{}.sha256", target_name.to_lowercase())
-                || n == "sha256sums.txt"
-                || n == "checksums.txt"
-        });
-        if let Some(cs_url) =
-            checksum_asset.and_then(|a| a["browser_download_url"].as_str())
-        {
-            if let Ok(cs_resp) = http.get(cs_url).send().await {
-                if let Ok(text) = cs_resp.text().await {
-                    expected_sha256 = extract_sha256_for_asset(&text, target_name);
+    // Prefer GitHub's native asset `digest` ("sha256:<64 hex>"), fallback to SHA256SUMS.txt / <asset>.sha256
+    let mut expected_sha256: Option<String> = chosen_asset
+        .and_then(|a| a["digest"].as_str())
+        .and_then(|d| d.strip_prefix("sha256:"))
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit()));
+
+    if expected_sha256.is_none() {
+        if let Some(target_name) = asset_name.as_deref() {
+            let checksum_asset = assets.iter().find(|a| {
+                let n = a["name"].as_str().unwrap_or("").to_lowercase();
+                n == format!("{}.sha256", target_name.to_lowercase())
+                    || n == "sha256sums.txt"
+                    || n == "checksums.txt"
+            });
+            if let Some(cs_url) =
+                checksum_asset.and_then(|a| a["browser_download_url"].as_str())
+            {
+                if let Ok(cs_resp) = http.get(cs_url).send().await {
+                    if let Ok(text) = cs_resp.text().await {
+                        expected_sha256 = extract_sha256_for_asset(&text, target_name);
+                    }
                 }
             }
         }
@@ -322,9 +211,9 @@ async fn check_github_release(
         expected_sha256,
         release_page_url: release["html_url"].as_str().map(String::from),
         message: if newer {
-            Some(format!("New release v{latest_clean} available."))
+            Some(format!("GitHub release v{latest_clean} is available."))
         } else {
-            Some(format!("Up to date (v{CURRENT_VERSION})."))
+            Some(format!("Up to date with GitHub (v{CURRENT_VERSION})."))
         },
     })
 }
@@ -372,16 +261,18 @@ fn emit_update_progress(
     );
 }
 
-/// Stream-download the update binary, verify optional SHA-256, and apply via installer or atomic swap.
-pub async fn download_and_apply_update(
+/// Stream-download an official GitHub Release asset, verify SHA-256, and apply via installer or atomic swap.
+pub async fn download_and_apply_github_update(
     app: &AppHandle,
     download_url: &str,
     asset_name: Option<&str>,
     asset_kind: &str,
     expected_sha256: Option<&str>,
 ) -> Result<String> {
-    if !download_url.starts_with("https://") {
-        bail!("Refusing non-HTTPS update URL for security: `{download_url}`");
+    if !download_url.starts_with(ALLOWED_RELEASE_PREFIX) {
+        bail!(
+            "Refusing download URL outside official GitHub Releases ({GITHUB_REPO}): `{download_url}`"
+        );
     }
 
     let http = Client::builder()
@@ -389,15 +280,22 @@ pub async fn download_and_apply_update(
         .timeout(Duration::from_secs(300))
         .build()?;
 
-    emit_update_progress(app, "downloading", 2, 0, 0, "Connecting to release server...");
+    emit_update_progress(
+        app,
+        "downloading",
+        2,
+        0,
+        0,
+        "Connecting to GitHub Releases...",
+    );
 
     let mut resp = http
         .get(download_url)
         .send()
         .await
-        .context("Failed to start update download")?;
+        .context("Failed to start GitHub release download")?;
     if !resp.status().is_success() {
-        bail!("Update download failed (HTTP {})", resp.status().as_u16());
+        bail!("GitHub download failed (HTTP {})", resp.status().as_u16());
     }
 
     let total_bytes = resp.content_length().unwrap_or(0);
@@ -473,13 +371,12 @@ pub async fn download_and_apply_update(
     apply_verified_binary(app, &dest_path, asset_kind)
 }
 
-/// Apply a verified local or downloaded `.exe` update package.
-pub fn apply_verified_binary(app: &AppHandle, binary_path: &Path, kind: &str) -> Result<String> {
+fn apply_verified_binary(app: &AppHandle, binary_path: &Path, kind: &str) -> Result<String> {
     if !binary_path.exists() {
         bail!("Update package not found at `{}`", binary_path.display());
     }
 
-    emit_update_progress(app, "applying", 98, 0, 0, "Applying verified update...");
+    emit_update_progress(app, "applying", 98, 0, 0, "Applying verified GitHub update...");
 
     let is_installer = kind == "installer"
         || binary_path
@@ -498,14 +395,12 @@ pub fn apply_verified_binary(app: &AppHandle, binary_path: &Path, kind: &str) ->
             100,
             0,
             0,
-            "Installer launched — closing ObsidianRBX...",
+            "Installer launched - closing ObsidianRBX...",
         );
         app.exit(0);
         return Ok("Launched installer update".to_string());
     }
 
-    // Atomic Windows self-replacement for standalone ObsidianRBX.exe:
-    // Windows permits renaming a currently running executable while locked.
     let current_exe = std::env::current_exe().context("Cannot locate current executable")?;
     let backup_exe = old_exe_path(&current_exe);
     if backup_exe.exists() {
@@ -516,7 +411,6 @@ pub fn apply_verified_binary(app: &AppHandle, binary_path: &Path, kind: &str) ->
         .context("Failed to stage current executable for atomic swap")?;
 
     if let Err(copy_err) = fs::copy(binary_path, &current_exe) {
-        // Roll back cleanly if copy fails
         let _ = fs::rename(&backup_exe, &current_exe);
         bail!("Failed to copy updated binary (rolled back cleanly): {copy_err}");
     }
@@ -558,5 +452,10 @@ mod tests {
             extract_sha256_for_asset(&sums, "ObsidianRBX-Setup.exe"),
             Some(hash)
         );
+    }
+
+    #[test]
+    fn enforces_official_github_release_url_prefix() {
+        assert!(ALLOWED_RELEASE_PREFIX.starts_with("https://github.com/pietossing2006-art/ObsidianRBX-Multi-Instance/releases/download/"));
     }
 }

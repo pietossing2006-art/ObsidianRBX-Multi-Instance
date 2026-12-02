@@ -184,9 +184,8 @@ export interface AppSettings {
   shuffleLowest: boolean;
   shufflePageCount: number;
   localApi: LocalApiConfig;
-  autoCheckUpdates: boolean;
-  updateSource: string;
   updateChannel: string;
+  skippedUpdateVersion: string | null;
 }
 
 export interface UpdateCheckResult {

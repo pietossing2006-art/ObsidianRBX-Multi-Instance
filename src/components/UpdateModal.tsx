@@ -8,10 +8,11 @@ import { ArrowRightSvg, UpdateOrbitSvg } from "./ObsidianIcons";
 interface Props {
   update: UpdateCheckResult;
   onClose: () => void;
+  onSkipVersion: (version: string) => Promise<void>;
   onToast: (kind: "success" | "error" | "info", title: string, detail?: string) => void;
 }
 
-export const UpdateModal: React.FC<Props> = ({ update, onClose, onToast }) => {
+export const UpdateModal: React.FC<Props> = ({ update, onClose, onSkipVersion, onToast }) => {
   const [installing, setInstalling] = useState(false);
   const [progress, setProgress] = useState<UpdateProgressEvent | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -153,6 +154,20 @@ export const UpdateModal: React.FC<Props> = ({ update, onClose, onToast }) => {
           )}
 
           <div className="flex items-center gap-2">
+            {update.latestVersion && (
+              <button
+                onClick={async () => {
+                  if (update.latestVersion) {
+                    await onSkipVersion(update.latestVersion);
+                  }
+                  onClose();
+                }}
+                disabled={installing}
+                className="text-xs text-zinc-400 hover:text-zinc-200 px-2.5 py-2 disabled:opacity-40"
+              >
+                Skip Version
+              </button>
+            )}
             <button
               onClick={onClose}
               disabled={installing}

@@ -125,7 +125,7 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse
     Json(json!({
         "ok": true,
         "app": "ObsidianRBX",
-        "version": "1.0.0",
+        "version": env!("CARGO_PKG_VERSION"),
         "vaultUnlocked": status.unlocked,
         "accountCount": status.account_count
     }))

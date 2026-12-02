@@ -151,17 +151,14 @@ export const api = {
   configureLocalApi: (config: LocalApiConfig) =>
     invoke<LocalApiStatus>("configure_local_api", { config }),
 
-  // Auto-Updater
-  checkForUpdates: (sourceOverride?: string) =>
-    invoke<UpdateCheckResult>("check_for_updates", {
-      sourceOverride: sourceOverride !== undefined ? sourceOverride : null,
-    }),
+  // GitHub Auto-Updater
+  checkForUpdates: () => invoke<UpdateCheckResult>("check_for_updates"),
+  skipUpdateVersion: (version: string | null) =>
+    invoke<AppSettings>("skip_update_version", { version }),
   downloadAndInstallUpdate: (params: {
     downloadUrl: string;
     assetName: string | null;
     assetKind: string;
     expectedSha256: string | null;
   }) => invoke<string>("download_and_install_update", params),
-  applyLocalUpdatePackage: (filePath: string) =>
-    invoke<string>("apply_local_update_package", { filePath }),
 };

@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useState } from "react";
+import { getVersion } from "@tauri-apps/api/app";
 import { CheckCircle2, AlertCircle, Info, X } from "lucide-react";
 import { api } from "./api";
 import type {
@@ -30,6 +31,7 @@ import { UpdateModal } from "./components/UpdateModal";
 
 export default function App() {
   const [vaultStatus, setVaultStatus] = useState<VaultStatus | null>(null);
+  const [appVersion, setAppVersion] = useState("1.0.1");
   const [booting, setBooting] = useState(true);
   const [activeTab, setActiveTab] = useState<NavTab>("dashboard");
 
@@ -92,12 +94,18 @@ export default function App() {
     setInspectingAccount((prev) => (prev ? accs.find((a) => a.id === prev.id) ?? null : null));
   }, []);
 
-  // Initial boot
+  // Initial boot + immediate startup auto-update check (works even on Lock Screen)
   useEffect(() => {
     (async () => {
       try {
-        const vs = await api.getVaultStatus();
+        const [vs, cfg, ver] = await Promise.all([
+          api.getVaultStatus(),
+          api.getSettings(),
+          getVersion().catch(() => "1.0.1"),
+        ]);
+        setAppVersion(ver);
         setVaultStatus(vs);
+        setSettings(cfg);
         if (vs.unlocked) {
           await loadWorkspaceData();
           api
@@ -105,6 +113,20 @@ export default function App() {
             .then(setAccounts)
             .catch(() => {});
         }
+        // Always automatically check GitHub Releases on launch and popup modal immediately if newer
+        api
+          .checkForUpdates()
+          .then((res) => {
+            setUpdateCheck(res);
+            if (
+              res.updateAvailable &&
+              res.latestVersion &&
+              res.latestVersion !== cfg.skippedUpdateVersion
+            ) {
+              setShowUpdateModal(true);
+            }
+          })
+          .catch(() => {});
       } catch (err) {
         pushToast("error", "Startup Error", String(err));
       } finally {
@@ -113,39 +135,16 @@ export default function App() {
     })();
   }, [loadWorkspaceData, pushToast]);
 
-  const checkUpdates = useCallback(
-    async (sourceOverride?: string): Promise<UpdateCheckResult | null> => {
-      try {
-        const res = await api.checkForUpdates(sourceOverride);
-        setUpdateCheck(res);
-        return res;
-      } catch (err) {
-        pushToast("error", "Update check failed", String(err));
-        return null;
-      }
-    },
-    [pushToast]
-  );
-
-  // Silent startup auto-update check when configured
-  useEffect(() => {
-    if (!vaultStatus?.unlocked || !settings?.autoCheckUpdates || !settings.updateSource.trim()) {
-      return;
+  const checkUpdates = useCallback(async (): Promise<UpdateCheckResult | null> => {
+    try {
+      const res = await api.checkForUpdates();
+      setUpdateCheck(res);
+      return res;
+    } catch (err) {
+      pushToast("error", "GitHub update check failed", String(err));
+      return null;
     }
-    api
-      .checkForUpdates()
-      .then((res) => {
-        setUpdateCheck(res);
-        if (res.updateAvailable) {
-          pushToast(
-            "info",
-            `ObsidianRBX v${res.latestVersion} available`,
-            "Click Update Available in the sidebar to install."
-          );
-        }
-      })
-      .catch(() => {});
-  }, [vaultStatus?.unlocked, settings?.autoCheckUpdates, settings?.updateSource, pushToast]);
+  }, [pushToast]);
 
   // Live polling for Roblox instances (every 4s) and presence (per settings)
   useEffect(() => {
@@ -307,22 +306,42 @@ export default function App() {
     );
   }
 
+  const handleSkipVersion = async (version: string) => {
+    try {
+      const updated = await api.skipUpdateVersion(version);
+      setSettings(updated);
+      pushToast("info", `Skipped v${version}`, "You will be notified when the next version releases.");
+    } catch (err) {
+      pushToast("error", "Could not save skipped version", String(err));
+    }
+  };
+
   if (!vaultStatus || !vaultStatus.unlocked) {
     return (
-      <LockScreen
-        status={
-          vaultStatus ?? {
-            exists: false,
-            unlocked: false,
-            mode: null,
-            accountCount: 0,
-            vaultPath: "",
-            ramDetectedPath: null,
+      <>
+        <LockScreen
+          status={
+            vaultStatus ?? {
+              exists: false,
+              unlocked: false,
+              mode: null,
+              accountCount: 0,
+              vaultPath: "",
+              ramDetectedPath: null,
+            }
           }
-        }
-        onInit={handleInitVault}
-        onUnlock={handleUnlockVault}
-      />
+          onInit={handleInitVault}
+          onUnlock={handleUnlockVault}
+        />
+        {showUpdateModal && updateCheck && (
+          <UpdateModal
+            update={updateCheck}
+            onClose={() => setShowUpdateModal(false)}
+            onSkipVersion={handleSkipVersion}
+            onToast={pushToast}
+          />
+        )}
+      </>
     );
   }
 
@@ -331,6 +350,7 @@ export default function App() {
       <Sidebar
         activeTab={activeTab}
         onSelectTab={setActiveTab}
+        appVersion={appVersion}
         accountCount={accounts.length}
         runningCount={instances.length}
         apiRunning={apiStatus?.running ?? false}
@@ -438,6 +458,7 @@ export default function App() {
 
           {activeTab === "settings" && settings && (
             <SettingsView
+              appVersion={appVersion}
               settings={settings}
               vaultStatus={vaultStatus}
               protection={protection}
@@ -484,6 +505,7 @@ export default function App() {
         <UpdateModal
           update={updateCheck}
           onClose={() => setShowUpdateModal(false)}
+          onSkipVersion={handleSkipVersion}
           onToast={pushToast}
         />
       )}
