@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useCallback, useMemo, useState } from "react";
 import {
   Layers,
   Plus,
@@ -43,7 +43,152 @@ const EMPTY_SQUAD = (): LaunchSquad => ({
   lastLaunched: null,
 });
 
-export const SquadsView: React.FC<Props> = ({
+interface SquadCardProps {
+  sq: LaunchSquad;
+  accountMap: Map<string, AccountView>;
+  launching: boolean;
+  onEdit: (sq: LaunchSquad) => void;
+  onDelete: (sq: LaunchSquad) => void;
+  onLaunch: (sq: LaunchSquad) => Promise<void>;
+}
+
+const SquadCard = React.memo<SquadCardProps>(
+  ({ sq, accountMap, launching, onEdit, onDelete, onLaunch }) => {
+    const members = useMemo(
+      () =>
+        sq.accountIds
+          .map((id) => accountMap.get(id))
+          .filter((a): a is AccountView => Boolean(a)),
+      [sq.accountIds, accountMap]
+    );
+    const lastLaunchedLabel = useMemo(
+      () =>
+        sq.lastLaunched
+          ? `Last launched ${new Date(sq.lastLaunched).toLocaleString()}`
+          : "Never launched yet",
+      [sq.lastLaunched]
+    );
+
+    return (
+      <div className="glass-card rounded-2xl p-5 flex flex-col justify-between gap-4">
+        <div className="space-y-3">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <h3 className="text-base font-semibold text-white">{sq.name}</h3>
+              {sq.description && (
+                <p className="text-xs text-zinc-400 mt-0.5">{sq.description}</p>
+              )}
+            </div>
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                onClick={() => onEdit(sq)}
+                className="p-1.5 rounded-lg text-zinc-400 hover:text-white hover:bg-white/8"
+                title="Edit squad"
+              >
+                <Pencil className="w-3.5 h-3.5" />
+              </button>
+              <button
+                onClick={() => onDelete(sq)}
+                className="p-1.5 rounded-lg text-zinc-400 hover:text-rose-400 hover:bg-rose-500/10"
+                title="Delete squad"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+
+          {/* Overlapping Member Avatars */}
+          <div className="flex items-center gap-2.5">
+            <div className="flex -space-x-2">
+              {members.slice(0, 6).map((m) =>
+                m.avatarUrl ? (
+                  <img
+                    key={m.id}
+                    src={m.avatarUrl}
+                    alt={m.username}
+                    title={m.alias || m.username}
+                    loading="lazy"
+                    decoding="async"
+                    className="w-8 h-8 rounded-xl object-cover border-2 border-[#13131d] bg-zinc-900"
+                  />
+                ) : (
+                  <div
+                    key={m.id}
+                    title={m.alias || m.username}
+                    className="w-8 h-8 rounded-xl bg-accent-soft border-2 border-[#13131d] flex items-center justify-center text-[10px] font-bold text-accent"
+                  >
+                    {m.username.slice(0, 2).toUpperCase()}
+                  </div>
+                )
+              )}
+              {members.length > 6 && (
+                <div className="w-8 h-8 rounded-xl bg-white/10 border-2 border-[#13131d] flex items-center justify-center text-[10px] font-mono text-zinc-200">
+                  +{members.length - 6}
+                </div>
+              )}
+            </div>
+            <span className="text-xs text-zinc-400">
+              {members.length} account(s)
+            </span>
+          </div>
+
+          {/* Target & Automation Badges */}
+          <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+            {sq.vipLink ? (
+              <span className="px-2 py-0.5 rounded-full accent-badge">
+                VIP / Share Server
+              </span>
+            ) : sq.followUsername ? (
+              <span className="px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-200 border border-sky-400/25">
+                Follow @{sq.followUsername}
+              </span>
+            ) : sq.placeId ? (
+              <span className="px-2 py-0.5 rounded-full bg-white/[0.06] text-zinc-200 border border-white/10 font-mono">
+                Place {sq.placeId}
+                {sq.shuffleServer ? (sq.shuffleLowest ? " (Lowest)" : " (Shuffle)") : ""}
+              </span>
+            ) : null}
+
+            {sq.autoTile && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-sky-500/12 text-sky-300 border border-sky-400/20">
+                <Grid2x2 className="w-3 h-3" />
+                Auto-Tile{sq.tileColumns ? ` (${sq.tileColumns} col)` : ""}
+              </span>
+            )}
+
+            {sq.overrideFps && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/12 text-amber-300 border border-amber-400/20 font-mono">
+                <Gauge className="w-3 h-3" />
+                {sq.overrideFps} FPS
+              </span>
+            )}
+
+            {sq.enableWatchdog && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/12 text-emerald-300 border border-emerald-400/20">
+                <ShieldCheck className="w-3 h-3" />
+                Auto-Rejoin
+              </span>
+            )}
+          </div>
+        </div>
+
+        <div className="pt-3 border-t border-white/[0.06] flex items-center justify-between">
+          <span className="text-[11px] text-zinc-500">{lastLaunchedLabel}</span>
+          <button
+            onClick={() => onLaunch(sq)}
+            disabled={launching || members.length === 0}
+            className="btn-primary rounded-xl px-4 py-2 text-xs font-semibold flex items-center gap-1.5 disabled:opacity-45"
+          >
+            <Play className="w-3.5 h-3.5 fill-current" />
+            {launching ? "Launching..." : "Launch Squad"}
+          </button>
+        </div>
+      </div>
+    );
+  }
+);
+
+export const SquadsView: React.FC<Props> = React.memo(({
   squads,
   accounts,
   onSquadsChanged,
@@ -61,18 +206,23 @@ export const SquadsView: React.FC<Props> = ({
     [accounts]
   );
 
+  const editingAccountSet = useMemo(
+    () => new Set(editing?.accountIds ?? []),
+    [editing?.accountIds]
+  );
+
   const groups = useMemo(() => {
     const s = new Set<string>();
     accounts.forEach((a) => s.add(a.group || "Default"));
     return Array.from(s).sort();
   }, [accounts]);
 
-  const openEditor = (squad?: LaunchSquad) => {
+  const openEditor = useCallback((squad?: LaunchSquad) => {
     const base = squad ? { ...squad, accountIds: [...squad.accountIds] } : EMPTY_SQUAD();
     setEditing(base);
     setPlaceStr(base.placeId ? String(base.placeId) : "");
     setFpsStr(base.overrideFps ? String(base.overrideFps) : "");
-  };
+  }, []);
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -110,15 +260,18 @@ export const SquadsView: React.FC<Props> = ({
     }
   };
 
-  const handleDelete = async (sq: LaunchSquad) => {
-    try {
-      const updated = await api.deleteSquad(sq.id);
-      onSquadsChanged(updated);
-      onToast("info", `Deleted squad "${sq.name}"`);
-    } catch (err) {
-      onToast("error", "Delete failed", String(err));
-    }
-  };
+  const handleDelete = useCallback(
+    async (sq: LaunchSquad) => {
+      try {
+        const updated = await api.deleteSquad(sq.id);
+        onSquadsChanged(updated);
+        onToast("info", `Deleted squad "${sq.name}"`);
+      } catch (err) {
+        onToast("error", "Delete failed", String(err));
+      }
+    },
+    [onSquadsChanged, onToast]
+  );
 
   const toggleSquadAccount = (id: string) => {
     if (!editing) return;
@@ -158,7 +311,7 @@ export const SquadsView: React.FC<Props> = ({
 
       {squads.length === 0 ? (
         <div className="glass-panel rounded-3xl py-16 px-6 text-center space-y-3">
-          <Layers className="w-9 h-9 text-violet-400/60 mx-auto" />
+          <Layers className="w-9 h-9 text-accent opacity-65 mx-auto" />
           <div className="text-sm font-semibold text-white">No Launch Squads Yet</div>
           <p className="text-xs text-zinc-400 max-w-md mx-auto leading-relaxed">
             Bundle your alt accounts, target Place ID or VIP link, window grid columns, FPS cap, and
@@ -174,129 +327,17 @@ export const SquadsView: React.FC<Props> = ({
         </div>
       ) : (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-          {squads.map((sq) => {
-            const members = sq.accountIds
-              .map((id) => accountMap.get(id))
-              .filter((a): a is AccountView => Boolean(a));
-            return (
-              <div key={sq.id} className="glass-card rounded-2xl p-5 flex flex-col justify-between gap-4">
-                <div className="space-y-3">
-                  <div className="flex items-start justify-between gap-3">
-                    <div>
-                      <h3 className="text-base font-semibold text-white">{sq.name}</h3>
-                      {sq.description && (
-                        <p className="text-xs text-zinc-400 mt-0.5">{sq.description}</p>
-                      )}
-                    </div>
-                    <div className="flex items-center gap-1 shrink-0">
-                      <button
-                        onClick={() => openEditor(sq)}
-                        className="p-1.5 rounded-lg text-zinc-400 hover:text-white hover:bg-white/8"
-                        title="Edit squad"
-                      >
-                        <Pencil className="w-3.5 h-3.5" />
-                      </button>
-                      <button
-                        onClick={() => handleDelete(sq)}
-                        className="p-1.5 rounded-lg text-zinc-400 hover:text-rose-400 hover:bg-rose-500/10"
-                        title="Delete squad"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* Overlapping Member Avatars */}
-                  <div className="flex items-center gap-2.5">
-                    <div className="flex -space-x-2">
-                      {members.slice(0, 6).map((m) =>
-                        m.avatarUrl ? (
-                          <img
-                            key={m.id}
-                            src={m.avatarUrl}
-                            alt={m.username}
-                            title={m.alias || m.username}
-                            className="w-8 h-8 rounded-xl object-cover border-2 border-[#13131d] bg-zinc-900"
-                          />
-                        ) : (
-                          <div
-                            key={m.id}
-                            title={m.alias || m.username}
-                            className="w-8 h-8 rounded-xl bg-violet-600/30 border-2 border-[#13131d] flex items-center justify-center text-[10px] font-bold text-violet-200"
-                          >
-                            {m.username.slice(0, 2).toUpperCase()}
-                          </div>
-                        )
-                      )}
-                      {members.length > 6 && (
-                        <div className="w-8 h-8 rounded-xl bg-white/10 border-2 border-[#13131d] flex items-center justify-center text-[10px] font-mono text-zinc-200">
-                          +{members.length - 6}
-                        </div>
-                      )}
-                    </div>
-                    <span className="text-xs text-zinc-400">
-                      {members.length} account(s)
-                    </span>
-                  </div>
-
-                  {/* Target & Automation Badges */}
-                  <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                    {sq.vipLink ? (
-                      <span className="px-2 py-0.5 rounded-full bg-violet-500/15 text-violet-200 border border-violet-400/25">
-                        VIP / Share Server
-                      </span>
-                    ) : sq.followUsername ? (
-                      <span className="px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-200 border border-sky-400/25">
-                        Follow @{sq.followUsername}
-                      </span>
-                    ) : sq.placeId ? (
-                      <span className="px-2 py-0.5 rounded-full bg-white/[0.06] text-zinc-200 border border-white/10 font-mono">
-                        Place {sq.placeId}
-                        {sq.shuffleServer ? (sq.shuffleLowest ? " (Lowest)" : " (Shuffle)") : ""}
-                      </span>
-                    ) : null}
-
-                    {sq.autoTile && (
-                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-sky-500/12 text-sky-300 border border-sky-400/20">
-                        <Grid2x2 className="w-3 h-3" />
-                        Auto-Tile{sq.tileColumns ? ` (${sq.tileColumns} col)` : ""}
-                      </span>
-                    )}
-
-                    {sq.overrideFps && (
-                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/12 text-amber-300 border border-amber-400/20 font-mono">
-                        <Gauge className="w-3 h-3" />
-                        {sq.overrideFps} FPS
-                      </span>
-                    )}
-
-                    {sq.enableWatchdog && (
-                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/12 text-emerald-300 border border-emerald-400/20">
-                        <ShieldCheck className="w-3 h-3" />
-                        Auto-Rejoin
-                      </span>
-                    )}
-                  </div>
-                </div>
-
-                <div className="pt-3 border-t border-white/[0.06] flex items-center justify-between">
-                  <span className="text-[11px] text-zinc-500">
-                    {sq.lastLaunched
-                      ? `Last launched ${new Date(sq.lastLaunched).toLocaleString()}`
-                      : "Never launched yet"}
-                  </span>
-                  <button
-                    onClick={() => onLaunchSquad(sq)}
-                    disabled={launching || members.length === 0}
-                    className="btn-primary rounded-xl px-4 py-2 text-xs font-semibold flex items-center gap-1.5 disabled:opacity-45"
-                  >
-                    <Play className="w-3.5 h-3.5 fill-current" />
-                    {launching ? "Launching..." : "Launch Squad"}
-                  </button>
-                </div>
-              </div>
-            );
-          })}
+          {squads.map((sq) => (
+            <SquadCard
+              key={sq.id}
+              sq={sq}
+              accountMap={accountMap}
+              launching={launching}
+              onEdit={openEditor}
+              onDelete={handleDelete}
+              onLaunch={onLaunchSquad}
+            />
+          ))}
         </div>
       )}
 
@@ -394,7 +435,7 @@ export const SquadsView: React.FC<Props> = ({
                       onChange={(e) =>
                         setEditing({ ...editing, shuffleServer: e.target.checked })
                       }
-                      className="accent-violet-500"
+                      className="accent-checkbox"
                     />
                     Shuffle Public Server
                   </label>
@@ -406,7 +447,7 @@ export const SquadsView: React.FC<Props> = ({
                       onChange={(e) =>
                         setEditing({ ...editing, shuffleLowest: e.target.checked })
                       }
-                      className="accent-violet-500"
+                      className="accent-checkbox"
                     />
                     Pick Lowest Population
                   </label>
@@ -424,7 +465,7 @@ export const SquadsView: React.FC<Props> = ({
                       type="checkbox"
                       checked={editing.autoTile}
                       onChange={(e) => setEditing({ ...editing, autoTile: e.target.checked })}
-                      className="accent-violet-500"
+                      className="accent-checkbox"
                     />
                     <span>Auto-Tile Windows</span>
                   </label>
@@ -482,7 +523,7 @@ export const SquadsView: React.FC<Props> = ({
                         key={g}
                         type="button"
                         onClick={() => addGroupToSquad(g)}
-                        className="text-[10.5px] px-2 py-0.5 rounded-lg bg-white/[0.05] hover:bg-violet-500/20 text-zinc-300 border border-white/[0.08]"
+                        className="text-[10.5px] px-2 py-0.5 rounded-lg bg-white/[0.05] hover:bg-accent-soft hover:border-accent text-zinc-300 border border-white/[0.08] transition"
                       >
                         + Group: {g}
                       </button>
@@ -492,7 +533,7 @@ export const SquadsView: React.FC<Props> = ({
 
                 <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 max-h-48 overflow-y-auto pr-1">
                   {accounts.map((acc) => {
-                    const checked = editing.accountIds.includes(acc.id);
+                    const checked = editingAccountSet.has(acc.id);
                     return (
                       <button
                         key={acc.id}
@@ -500,12 +541,12 @@ export const SquadsView: React.FC<Props> = ({
                         onClick={() => toggleSquadAccount(acc.id)}
                         className={`p-2 rounded-xl border text-left flex items-center gap-2 text-xs transition-all ${
                           checked
-                            ? "bg-violet-500/18 border-violet-400/50 text-white"
+                            ? "bg-accent-soft border-accent text-white"
                             : "bg-white/[0.02] border-white/[0.07] text-zinc-400 hover:text-zinc-200"
                         }`}
                       >
                         {checked ? (
-                          <CheckSquare className="w-3.5 h-3.5 text-violet-300 shrink-0" />
+                          <CheckSquare className="w-3.5 h-3.5 text-accent shrink-0" />
                         ) : (
                           <Square className="w-3.5 h-3.5 text-zinc-600 shrink-0" />
                         )}
@@ -539,4 +580,4 @@ export const SquadsView: React.FC<Props> = ({
       )}
     </div>
   );
-};
+});

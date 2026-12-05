@@ -1,6 +1,6 @@
 [package]
 name = "obsidian-rbx-setup"
-version = "1.3.0"
+version = "1.4.0"
 description = "ObsidianRBX — Interactive Native Windows Installer"
 authors = ["ObsidianRBX"]
 edition = "2021"

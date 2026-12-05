@@ -8,6 +8,10 @@
     --accent-glow: rgba(124, 58, 237, 0.18);
     --accent-glow-secondary: rgba(14, 165, 233, 0.09);
     --surface-bg: #08080d;
+    --surface-chrome: color-mix(in srgb, var(--surface-bg) 93%, #ffffff 3%);
+    --accent-soft: color-mix(in srgb, var(--accent-primary) 15%, transparent);
+    --accent-border: color-mix(in srgb, var(--accent-primary) 38%, transparent);
+    --accent-text: color-mix(in srgb, var(--accent-primary) 52%, #ffffff 48%);
   }
 
   body {
@@ -21,79 +25,150 @@
   }
 }
 
-/* Obsidian Studio Glass Surfaces */
-.glass-panel {
-  background: linear-gradient(180deg, rgba(22, 22, 32, 0.88) 0%, rgba(14, 14, 22, 0.92) 100%);
-  border: 1px solid rgba(255, 255, 255, 0.08);
+/* Shared 4-Theme Utility Tokens (supports hover:/focus:/group-hover: variants) */
+@utility text-accent {
+  color: var(--accent-text);
+}
+
+@utility bg-accent-soft {
+  background-color: var(--accent-soft);
+}
+
+@utility border-accent {
+  border-color: var(--accent-border);
+}
+
+@utility ring-accent {
   box-shadow:
-    0 1px 0 0 rgba(255, 255, 255, 0.045) inset,
-    0 14px 36px -12px rgba(0, 0, 0, 0.7);
-  backdrop-filter: blur(20px);
+    0 0 0 1px var(--accent-border),
+    0 0 16px -4px var(--accent-glow);
 }
 
-.glass-card {
-  background: linear-gradient(180deg, rgba(26, 26, 38, 0.74) 0%, rgba(16, 16, 25, 0.84) 100%);
-  border: 1px solid rgba(255, 255, 255, 0.075);
-  transition: border-color 180ms ease, transform 180ms ease, box-shadow 180ms ease, background 180ms ease;
-}
+/* Obsidian Studio Glass & Theme Component Surfaces */
+@layer components {
+  .surface-chrome {
+    background-color: color-mix(in srgb, var(--surface-chrome) 96%, transparent);
+  }
 
-.glass-card:hover {
-  border-color: color-mix(in srgb, var(--accent-primary) 45%, transparent);
-  box-shadow: 0 10px 30px -10px var(--accent-glow);
-}
+  .accent-badge {
+    background-color: var(--accent-soft);
+    color: var(--accent-text);
+    border: 1px solid var(--accent-border);
+  }
 
-.glass-card-selected {
-  background: linear-gradient(
-    180deg,
-    color-mix(in srgb, var(--accent-primary) 22%, transparent) 0%,
-    rgba(20, 19, 34, 0.94) 100%
-  );
-  border-color: color-mix(in srgb, var(--accent-primary) 70%, white 12%);
-  box-shadow:
-    0 0 0 1px color-mix(in srgb, var(--accent-primary) 28%, transparent),
-    0 12px 32px -10px var(--accent-glow);
-}
+  .accent-nav-active {
+    background: linear-gradient(
+      90deg,
+      color-mix(in srgb, var(--accent-primary) 24%, transparent) 0%,
+      color-mix(in srgb, var(--accent-secondary) 12%, transparent) 65%,
+      transparent 100%
+    );
+    color: #ffffff;
+    border-color: color-mix(in srgb, var(--accent-primary) 42%, transparent);
+    box-shadow:
+      inset 2px 0 0 0 var(--accent-primary),
+      inset 0 1px 0 0 rgba(255, 255, 255, 0.05);
+  }
 
-.obsidian-input {
-  background: rgba(10, 10, 16, 0.88);
-  border: 1px solid rgba(255, 255, 255, 0.095);
-  color: #f4f4f8;
-  transition: border-color 150ms ease, box-shadow 150ms ease;
-}
+  .accent-tab-active {
+    background-color: color-mix(in srgb, var(--accent-primary) 26%, transparent);
+    border-color: color-mix(in srgb, var(--accent-primary) 48%, transparent);
+    color: #ffffff;
+  }
 
-.obsidian-input:focus {
-  outline: none;
-  border-color: var(--accent-primary);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent-primary) 22%, transparent);
-}
+  .accent-checkbox {
+    accent-color: var(--accent-primary);
+  }
 
-.btn-primary {
-  background: linear-gradient(135deg, var(--accent-primary) 0%, var(--accent-secondary) 100%);
-  color: white;
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  box-shadow: 0 6px 22px -6px color-mix(in srgb, var(--accent-primary) 75%, transparent);
-  transition: filter 150ms ease, transform 120ms ease, box-shadow 150ms ease;
-}
+  .bg-accent-gradient {
+    background: linear-gradient(90deg, var(--accent-primary) 0%, var(--accent-secondary) 100%);
+  }
 
-.btn-primary:hover:not(:disabled) {
-  filter: brightness(1.12);
-  box-shadow: 0 8px 26px -6px color-mix(in srgb, var(--accent-primary) 90%, transparent);
-}
+  .glass-panel {
+    background: linear-gradient(
+      180deg,
+      color-mix(in srgb, var(--surface-bg) 84%, #ffffff 7%) 0%,
+      color-mix(in srgb, var(--surface-bg) 93%, #ffffff 2%) 100%
+    );
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    box-shadow:
+      0 1px 0 0 rgba(255, 255, 255, 0.045) inset,
+      0 14px 36px -12px rgba(0, 0, 0, 0.7);
+    backdrop-filter: blur(10px);
+    contain: layout style;
+  }
 
-.btn-primary:active:not(:disabled) {
-  transform: translateY(1px);
-}
+  .glass-card {
+    background: linear-gradient(
+      180deg,
+      color-mix(in srgb, var(--surface-bg) 78%, #ffffff 8%) 0%,
+      color-mix(in srgb, var(--surface-bg) 89%, #ffffff 3%) 100%
+    );
+    border: 1px solid rgba(255, 255, 255, 0.075);
+    box-shadow: 0 1px 0 0 rgba(255, 255, 255, 0.035) inset;
+    transition: border-color 150ms ease, box-shadow 150ms ease;
+    contain: layout style;
+  }
 
-.btn-secondary {
-  background: rgba(255, 255, 255, 0.055);
-  border: 1px solid rgba(255, 255, 255, 0.095);
-  color: #e4e4ec;
-  transition: background 150ms ease, border-color 150ms ease;
-}
+  .glass-card:hover {
+    border-color: color-mix(in srgb, var(--accent-primary) 45%, transparent);
+    box-shadow: 0 10px 30px -10px var(--accent-glow);
+  }
 
-.btn-secondary:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.095);
-  border-color: rgba(255, 255, 255, 0.18);
+  .glass-card-selected {
+    background: linear-gradient(
+      180deg,
+      color-mix(in srgb, var(--accent-primary) 22%, var(--surface-bg)) 0%,
+      color-mix(in srgb, var(--surface-bg) 90%, var(--accent-secondary) 10%) 100%
+    );
+    border: 1px solid color-mix(in srgb, var(--accent-primary) 70%, white 12%);
+    box-shadow:
+      0 0 0 1px color-mix(in srgb, var(--accent-primary) 28%, transparent),
+      0 12px 32px -10px var(--accent-glow);
+    contain: layout style;
+  }
+
+  .obsidian-input {
+    background: color-mix(in srgb, var(--surface-bg) 88%, #000000 12%);
+    border: 1px solid rgba(255, 255, 255, 0.095);
+    color: #f4f4f8;
+    transition: border-color 150ms ease, box-shadow 150ms ease;
+  }
+
+  .obsidian-input:focus {
+    outline: none;
+    border-color: var(--accent-primary);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent-primary) 22%, transparent);
+  }
+
+  .btn-primary {
+    background: linear-gradient(135deg, var(--accent-primary) 0%, var(--accent-secondary) 100%);
+    color: white;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    box-shadow: 0 6px 22px -6px color-mix(in srgb, var(--accent-primary) 75%, transparent);
+    transition: filter 150ms ease, transform 120ms ease, box-shadow 150ms ease;
+  }
+
+  .btn-primary:hover:not(:disabled) {
+    filter: brightness(1.12);
+    box-shadow: 0 8px 26px -6px color-mix(in srgb, var(--accent-primary) 90%, transparent);
+  }
+
+  .btn-primary:active:not(:disabled) {
+    transform: translateY(1px);
+  }
+
+  .btn-secondary {
+    background: rgba(255, 255, 255, 0.055);
+    border: 1px solid rgba(255, 255, 255, 0.095);
+    color: #e4e4ec;
+    transition: background 150ms ease, border-color 150ms ease;
+  }
+
+  .btn-secondary:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.095);
+    border-color: rgba(255, 255, 255, 0.18);
+  }
 }
 
 /* Crisp Obsidian Scrollbars */

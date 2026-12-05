@@ -7,9 +7,12 @@ use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::fs;
-use std::path::Path;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// Default built-in themes written to `<install_dir>/themes/*.json` if missing.
 pub fn builtin_themes() -> Vec<ThemeDescriptor> {
@@ -97,7 +100,34 @@ pub fn list_themes(layout: &ProgramLayout) -> Vec<ThemeDescriptor> {
 }
 
 #[cfg(windows)]
-fn query_guard_dll(dll_path: &Path) -> Option<(String, u64, u64, u32, u32)> {
+#[derive(Clone)]
+struct GuardDllBindings {
+    abi_version: String,
+    f_tot: extern "C" fn() -> u64,
+    f_avail: extern "C" fn() -> u64,
+    f_cores: extern "C" fn() -> u32,
+    f_rbx: extern "C" fn() -> u32,
+}
+
+#[cfg(windows)]
+enum GuardDllState {
+    Loaded(GuardDllBindings),
+    Unavailable(Instant),
+}
+
+#[cfg(windows)]
+struct GuardDllCacheEntry {
+    path: PathBuf,
+    state: GuardDllState,
+}
+
+#[cfg(windows)]
+static GUARD_DLL_CACHE: OnceLock<Mutex<Option<GuardDllCacheEntry>>> = OnceLock::new();
+#[cfg(windows)]
+const GUARD_DLL_RETRY_INTERVAL: Duration = Duration::from_secs(60);
+
+#[cfg(windows)]
+fn load_guard_dll_bindings(dll_path: &Path) -> Option<GuardDllBindings> {
     use windows::core::{PCSTR, PCWSTR};
     use windows::Win32::Foundation::FreeLibrary;
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -113,7 +143,7 @@ fn query_guard_dll(dll_path: &Path) -> Option<(String, u64, u64, u32, u32)> {
 
     unsafe {
         let module = LoadLibraryW(PCWSTR(wide.as_ptr())).ok()?;
-        let res = (|| -> Option<(String, u64, u64, u32, u32)> {
+        let res = (|| -> Option<GuardDllBindings> {
             let f_ver: extern "C" fn() -> u32 = std::mem::transmute(
                 GetProcAddress(module, PCSTR(b"obsidian_guard_abi_version\0".as_ptr()))?,
             );
@@ -131,12 +161,62 @@ fn query_guard_dll(dll_path: &Path) -> Option<(String, u64, u64, u32, u32)> {
             );
 
             let v = f_ver();
-            let ver_str = format!("{}.{}.{}", (v >> 16) & 0xff, (v >> 8) & 0xff, v & 0xff);
-            Some((ver_str, f_tot(), f_avail(), f_cores(), f_rbx()))
+            let abi_version = format!("{}.{}.{}", (v >> 16) & 0xff, (v >> 8) & 0xff, v & 0xff);
+            Some(GuardDllBindings {
+                abi_version,
+                f_tot,
+                f_avail,
+                f_cores,
+                f_rbx,
+            })
         })();
-        let _ = FreeLibrary(module);
+        if res.is_none() {
+            let _ = FreeLibrary(module);
+        }
+        // On success, keep the loaded module resident for the process lifetime so cached
+        // function pointers stay valid and we avoid repeated LoadLibraryW/FreeLibrary overhead.
         res
     }
+}
+
+#[cfg(windows)]
+fn query_guard_dll(dll_path: &Path) -> Option<(String, u64, u64, u32, u32)> {
+    let cache = GUARD_DLL_CACHE.get_or_init(|| Mutex::new(None));
+    let bindings = {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        let cached = match guard.as_ref() {
+            Some(entry) if entry.path == dll_path => match &entry.state {
+                GuardDllState::Loaded(b) => Some(Some(b.clone())),
+                GuardDllState::Unavailable(ts) if ts.elapsed() < GUARD_DLL_RETRY_INTERVAL => {
+                    Some(None)
+                }
+                GuardDllState::Unavailable(_) => None,
+            },
+            _ => None,
+        };
+        if let Some(hit) = cached {
+            hit
+        } else {
+            let loaded = load_guard_dll_bindings(dll_path);
+            let state = match &loaded {
+                Some(b) => GuardDllState::Loaded(b.clone()),
+                None => GuardDllState::Unavailable(Instant::now()),
+            };
+            *guard = Some(GuardDllCacheEntry {
+                path: dll_path.to_path_buf(),
+                state,
+            });
+            loaded
+        }
+    }?;
+
+    Some((
+        bindings.abi_version,
+        (bindings.f_tot)(),
+        (bindings.f_avail)(),
+        (bindings.f_cores)(),
+        (bindings.f_rbx)(),
+    ))
 }
 
 #[cfg(not(windows))]
@@ -149,6 +229,12 @@ fn fallback_system_metrics() -> (u64, u64, u32) {
     use windows::Win32::System::SystemInformation::{
         GetSystemInfo, GlobalMemoryStatusEx, MEMORYSTATUSEX, SYSTEM_INFO,
     };
+    static CPU_CORES: OnceLock<u32> = OnceLock::new();
+    let cores = *CPU_CORES.get_or_init(|| unsafe {
+        let mut info = SYSTEM_INFO::default();
+        GetSystemInfo(&mut info);
+        info.dwNumberOfProcessors
+    });
     unsafe {
         let mut status = MEMORYSTATUSEX {
             dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
@@ -162,9 +248,7 @@ fn fallback_system_metrics() -> (u64, u64, u32) {
         } else {
             (0, 0)
         };
-        let mut info = SYSTEM_INFO::default();
-        GetSystemInfo(&mut info);
-        (tot, avail, info.dwNumberOfProcessors)
+        (tot, avail, cores)
     }
 }
 
@@ -173,21 +257,68 @@ fn fallback_system_metrics() -> (u64, u64, u32) {
     (0, 0, 1)
 }
 
-fn count_files_and_bytes(dir: &Path) -> (usize, u64) {
+struct FootprintCacheEntry {
+    root_dir: PathBuf,
+    computed_at: Instant,
+    files: usize,
+    bytes: u64,
+}
+
+static FOOTPRINT_CACHE: OnceLock<Mutex<Option<FootprintCacheEntry>>> = OnceLock::new();
+const FOOTPRINT_CACHE_TTL: Duration = Duration::from_secs(60);
+
+fn count_files_and_bytes(dir: &Path, skip_dir: &Path) -> (usize, u64) {
     let mut files = 0usize;
     let mut bytes = 0u64;
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_file() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_file() {
                 files += 1;
-                bytes += p.metadata().map(|m| m.len()).unwrap_or(0);
-            } else if p.is_dir() {
-                let (sf, sb) = count_files_and_bytes(&p);
+                bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
+            } else if ft.is_dir() {
+                let p = entry.path();
+                if p == skip_dir {
+                    continue;
+                }
+                let (sf, sb) = count_files_and_bytes(&p, skip_dir);
                 files += sf;
                 bytes += sb;
             }
         }
+    }
+    (files, bytes)
+}
+
+fn cached_install_footprint(layout: &ProgramLayout) -> (usize, u64) {
+    let cache = FOOTPRINT_CACHE.get_or_init(|| Mutex::new(None));
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.as_ref() {
+            if entry.root_dir == layout.root_dir
+                && entry.computed_at.elapsed() < FOOTPRINT_CACHE_TTL
+            {
+                return (entry.files, entry.bytes);
+            }
+        }
+    }
+    // Skip volatile Chromium cache\WebView2 shards so telemetry never churns disk I/O
+    // walking hundreds/thousands of locked browser cache files.
+    let webview_cache = layout.cache_dir.join("WebView2");
+    let (files, bytes) = count_files_and_bytes(&layout.root_dir, &webview_cache);
+    {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(FootprintCacheEntry {
+            root_dir: layout.root_dir.clone(),
+            computed_at: Instant::now(),
+            files,
+            bytes,
+        });
     }
     (files, bytes)
 }
@@ -204,7 +335,7 @@ pub fn collect_telemetry(layout: &ProgramLayout) -> SystemTelemetrySnapshot {
             (false, None, tot, avail, cores, 0)
         };
 
-    let (install_files, install_bytes) = count_files_and_bytes(&layout.root_dir);
+    let (install_files, install_bytes) = cached_install_footprint(layout);
     let ram_used_pct = if total_ram > 0 {
         (((total_ram.saturating_sub(avail_ram)) * 100) / total_ram) as u8
     } else {
@@ -252,15 +383,37 @@ pub fn read_log_file(layout: &ProgramLayout, name: &str, max_lines: usize) -> Re
             size_bytes: 0,
         });
     }
-    let meta = fs::metadata(&path)?;
-    let raw = fs::read_to_string(&path).unwrap_or_default();
-    let all_lines: Vec<String> = raw.lines().map(String::from).collect();
-    let start = all_lines.len().saturating_sub(max_lines.max(20));
+    let want_lines = max_lines.max(20);
+    let mut file = File::open(&path)?;
+    let size_bytes = file.metadata()?.len();
+
+    // Tail-seek large log files so reading the last N lines is O(1) memory & I/O.
+    let tail_budget = ((want_lines as u64).saturating_mul(512)).clamp(64 * 1024, 512 * 1024);
+    let seeked = size_bytes > tail_budget;
+    let mut buf = Vec::with_capacity(size_bytes.min(tail_budget) as usize);
+    if seeked {
+        file.seek(SeekFrom::Start(size_bytes - tail_budget))?;
+    }
+    file.read_to_end(&mut buf)?;
+
+    let raw = String::from_utf8_lossy(&buf);
+    let slice = if seeked {
+        raw.split_once('\n').map(|(_, rest)| rest).unwrap_or(&raw)
+    } else {
+        raw.as_ref()
+    };
+    let line_refs: Vec<&str> = slice.lines().collect();
+    let start = line_refs.len().saturating_sub(want_lines);
+    let lines: Vec<String> = line_refs[start..]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+
     Ok(LogFileContent {
         name: safe_name.to_string(),
         path: path.to_string_lossy().to_string(),
-        lines: all_lines[start..].to_vec(),
-        size_bytes: meta.len(),
+        lines,
+        size_bytes,
     })
 }
 
@@ -308,9 +461,8 @@ pub fn verify_integrity(layout: &ProgramLayout) -> IntegrityReport {
             });
             continue;
         }
-        match fs::read(&full) {
-            Ok(bytes) => {
-                let actual = hex::encode(Sha256::digest(&bytes));
+        match hash_file_sha256(&full) {
+            Ok(actual) => {
                 let ok = actual.eq_ignore_ascii_case(&expected);
                 if ok {
                     verified_count += 1;
@@ -343,6 +495,20 @@ pub fn verify_integrity(layout: &ProgramLayout) -> IntegrityReport {
         issue_count,
         files,
     }
+}
+
+fn hash_file_sha256(path: &Path) -> std::io::Result<String> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65_536];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
 }
 
 pub fn export_diagnostics(
@@ -442,3 +608,91 @@ pub fn play_sound_cue(layout: &ProgramLayout, cue: &str) {
 
 #[cfg(not(windows))]
 pub fn play_sound_cue(_layout: &ProgramLayout, _cue: &str) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use uuid::Uuid;
+
+    fn make_temp_layout() -> ProgramLayout {
+        let root = std::env::temp_dir().join(format!("obsidian_perf_test_{}", Uuid::new_v4()));
+        let layout = ProgramLayout {
+            bin_dir: root.join("bin"),
+            native_dir: root.join("native"),
+            vault_dir: root.join("vault"),
+            config_dir: root.join("config"),
+            squads_dir: root.join("squads"),
+            backups_dir: root.join("backups"),
+            logs_dir: root.join("logs"),
+            cache_dir: root.join("cache"),
+            updates_dir: root.join("updates"),
+            resources_dir: root.join("resources"),
+            themes_dir: root.join("themes"),
+            sounds_dir: root.join("sounds"),
+            profiles_dir: root.join("profiles"),
+            docs_dir: root.join("docs"),
+            diagnostics_dir: root.join("diagnostics"),
+            root_dir: root,
+            is_installed_mode: false,
+        };
+        fs::create_dir_all(&layout.logs_dir).unwrap();
+        fs::create_dir_all(layout.cache_dir.join("WebView2").join("EBWebView")).unwrap();
+        layout
+    }
+
+    #[test]
+    fn footprint_walk_skips_webview2_cache() {
+        let layout = make_temp_layout();
+        fs::write(layout.logs_dir.join("obsidian.log"), b"hello").unwrap();
+        fs::write(
+            layout
+                .cache_dir
+                .join("WebView2")
+                .join("EBWebView")
+                .join("huge.cache"),
+            vec![0u8; 4096],
+        )
+        .unwrap();
+
+        let skip = layout.cache_dir.join("WebView2");
+        let (files, bytes) = count_files_and_bytes(&layout.root_dir, &skip);
+        assert_eq!(files, 1);
+        assert_eq!(bytes, 5);
+
+        let _ = fs::remove_dir_all(&layout.root_dir);
+    }
+
+    #[test]
+    fn read_log_file_tail_seeks_large_log_cleanly() {
+        let layout = make_temp_layout();
+        let log_path = layout.logs_dir.join("obsidian.log");
+        {
+            let mut f = File::create(&log_path).unwrap();
+            for i in 0..3000 {
+                writeln!(f, "2026-01-01 [INFO] line-{i:04} padding-payload-0123456789abcdef").unwrap();
+            }
+        }
+        let res = read_log_file(&layout, "obsidian", 25).unwrap();
+        assert_eq!(res.lines.len(), 25);
+        assert!(res.lines.first().unwrap().contains("line-2975"));
+        assert!(res.lines.last().unwrap().contains("line-2999"));
+        assert!(res.size_bytes > 100_000);
+
+        let _ = fs::remove_dir_all(&layout.root_dir);
+    }
+
+    #[test]
+    fn streaming_sha256_matches_digest() {
+        let layout = make_temp_layout();
+        let fpath = layout.root_dir.join("sample.bin");
+        let data: Vec<u8> = (0..150_000usize).map(|i| (i % 251) as u8).collect();
+        fs::write(&fpath, &data).unwrap();
+
+        let expected = hex::encode(Sha256::digest(&data));
+        let actual = hash_file_sha256(&fpath).unwrap();
+        assert_eq!(actual, expected);
+
+        let _ = fs::remove_dir_all(&layout.root_dir);
+    }
+}

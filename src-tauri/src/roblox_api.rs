@@ -3,15 +3,83 @@ use anyhow::{anyhow, bail, Context, Result};
 use regex::Regex;
 use reqwest::{header, Client};
 use serde_json::{json, Value};
-use std::collections::HashMap;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
+const GAME_DETAILS_TTL: Duration = Duration::from_secs(15 * 60);
+const THUMBNAIL_TTL: Duration = Duration::from_secs(30 * 60);
+const USERNAME_TTL: Duration = Duration::from_secs(10 * 60);
+const IP_REGION_TTL: Duration = Duration::from_secs(60 * 60);
+const SERVER_REGION_TTL: Duration = Duration::from_secs(2 * 60);
+
+const MAX_GAME_DETAILS_CACHE: usize = 512;
+const MAX_THUMBNAIL_CACHE: usize = 1024;
+const MAX_USERNAME_CACHE: usize = 256;
+const MAX_IP_REGION_CACHE: usize = 512;
+const MAX_SERVER_REGION_CACHE: usize = 256;
+
+fn games_path_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"/games/(\d+)").unwrap())
+}
+
+fn vip_access_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"Roblox\.GameLauncher\.joinPrivateGame\(\d+,\s*'([0-9a-fA-F\-]{36})'").unwrap()
+    })
+}
+
+#[derive(Default)]
+struct ApiCache {
+    game_details: HashMap<i64, (Instant, (String, Option<i64>, Option<String>))>,
+    game_icons: HashMap<i64, (Instant, String)>,
+    avatar_headshots: HashMap<i64, (Instant, String)>,
+    username_ids: HashMap<String, (Instant, (i64, String))>,
+    ip_regions: HashMap<String, (Instant, String)>,
+    server_regions: HashMap<(i64, String), (Instant, (Option<String>, String, Option<u32>))>,
+}
+
+fn evict_if_needed<K: Eq + Hash + Clone, V>(
+    map: &mut HashMap<K, (Instant, V)>,
+    max_entries: usize,
+    ttl: Duration,
+) {
+    if map.len() < max_entries {
+        return;
+    }
+    map.retain(|_, (ts, _)| ts.elapsed() < ttl);
+    if map.len() >= max_entries {
+        let mut entries: Vec<(Instant, K)> =
+            map.iter().map(|(k, (ts, _))| (*ts, k.clone())).collect();
+        entries.sort_by_key(|(ts, _)| *ts);
+        let drop_count = (entries.len() / 2).max(1);
+        for (_, k) in entries.into_iter().take(drop_count) {
+            map.remove(&k);
+        }
+    }
+}
+
+fn dedup_i64(ids: &[i64]) -> Vec<i64> {
+    let mut seen = HashSet::with_capacity(ids.len());
+    let mut out = Vec::with_capacity(ids.len());
+    for &id in ids {
+        if id > 0 && seen.insert(id) {
+            out.push(id);
+        }
+    }
+    out
+}
+
 #[derive(Clone)]
 pub struct RobloxClient {
     http: Client,
+    cache: Arc<RwLock<ApiCache>>,
 }
 
 #[derive(Debug, Clone)]
@@ -36,10 +104,20 @@ impl RobloxClient {
     pub fn new() -> Result<Self> {
         let http = Client::builder()
             .user_agent(USER_AGENT)
+            .connect_timeout(Duration::from_secs(8))
             .timeout(Duration::from_secs(20))
+            .pool_max_idle_per_host(12)
+            .pool_idle_timeout(Duration::from_secs(90))
+            .tcp_keepalive(Duration::from_secs(30))
+            .tcp_nodelay(true)
+            .gzip(true)
+            .deflate(true)
             .build()
             .context("Failed to initialize HTTP client")?;
-        Ok(Self { http })
+        Ok(Self {
+            http,
+            cache: Arc::new(RwLock::new(ApiCache::default())),
+        })
     }
 
     fn cookie_header(cookie: &str) -> String {
@@ -49,6 +127,20 @@ impl RobloxClient {
 
     /// Validate a `.ROBLOSECURITY` cookie and fetch UserID, Username, DisplayName, Robux, and Headshot.
     pub async fn validate_cookie(&self, cookie: &str) -> Result<AuthenticatedProfile> {
+        self.validate_cookie_profile(cookie, true).await
+    }
+
+    /// Validate cookie + Robux balance without firing an individual 1-user headshot request
+    /// (used by batch health checks & bulk imports that batch-fetch avatars in one request).
+    pub async fn validate_cookie_without_avatar(&self, cookie: &str) -> Result<AuthenticatedProfile> {
+        self.validate_cookie_profile(cookie, false).await
+    }
+
+    async fn validate_cookie_profile(
+        &self,
+        cookie: &str,
+        include_avatar: bool,
+    ) -> Result<AuthenticatedProfile> {
         let resp = self
             .http
             .get("https://users.roblox.com/v1/users/authenticated")
@@ -77,18 +169,37 @@ impl RobloxClient {
             .unwrap_or(&username)
             .to_string();
 
-        let uid_slice = [user_id];
-        let (robux, avatar_map) = tokio::join!(
-            self.get_robux_balance(cookie, user_id),
-            self.get_avatar_headshots(&uid_slice)
-        );
+        let (robux, avatar_url) = if include_avatar {
+            let uid_slice = [user_id];
+            let (robux_res, avatar_map) = tokio::join!(
+                self.get_robux_balance(cookie, user_id),
+                self.get_avatar_headshots(&uid_slice)
+            );
+            (
+                robux_res.ok(),
+                avatar_map.ok().and_then(|mut m| m.remove(&user_id)),
+            )
+        } else {
+            let robux_res = self.get_robux_balance(cookie, user_id).await;
+            let cached_avatar = self
+                .cache
+                .read()
+                .ok()
+                .and_then(|c| {
+                    c.avatar_headshots
+                        .get(&user_id)
+                        .filter(|(ts, _)| ts.elapsed() < THUMBNAIL_TTL)
+                        .map(|(_, u)| u.clone())
+                });
+            (robux_res.ok(), cached_avatar)
+        };
 
         Ok(AuthenticatedProfile {
             user_id,
             username,
             display_name,
-            robux: robux.ok(),
-            avatar_url: avatar_map.ok().and_then(|mut m| m.remove(&user_id)),
+            robux,
+            avatar_url,
         })
     }
 
@@ -175,8 +286,7 @@ impl RobloxClient {
         let mut place_id = fallback_place_id.unwrap_or(0);
 
         // Extract /games/<placeId> from path if present
-        let path_re = Regex::new(r"/games/(\d+)").unwrap();
-        if let Some(cap) = path_re.captures(parsed.path()) {
+        if let Some(cap) = games_path_regex().captures(parsed.path()) {
             if let Ok(pid) = cap[1].parse::<i64>() {
                 place_id = pid;
             }
@@ -250,11 +360,9 @@ impl RobloxClient {
                 .await
                 .unwrap_or_default();
 
-            let access_re = Regex::new(
-                r"Roblox\.GameLauncher\.joinPrivateGame\(\d+,\s*'([0-9a-fA-F\-]{36})'",
-            )
-            .unwrap();
-            let access_code = access_re.captures(&html).map(|c| c[1].to_string());
+            let access_code = vip_access_regex()
+                .captures(&html)
+                .map(|c| c[1].to_string());
             if access_code.is_none() {
                 bail!("Could not resolve VIP server access code (check link validity and private server privacy)");
             }
@@ -317,13 +425,23 @@ impl RobloxClient {
         )
     }
 
-    /// Resolve a Roblox username to its numeric UserID.
+    /// Resolve a Roblox username to its numeric UserID (TTL-cached).
     pub async fn resolve_username_to_id(&self, username: &str) -> Result<(i64, String)> {
+        let trimmed = username.trim();
+        let cache_key = trimmed.to_ascii_lowercase();
+        if let Ok(guard) = self.cache.read() {
+            if let Some((ts, cached)) = guard.username_ids.get(&cache_key) {
+                if ts.elapsed() < USERNAME_TTL {
+                    return Ok(cached.clone());
+                }
+            }
+        }
+
         let resp = self
             .http
             .post("https://users.roblox.com/v1/usernames/users")
             .json(&json!({
-                "usernames": [username.trim()],
+                "usernames": [trimmed],
                 "excludeBannedUsers": false
             }))
             .send()
@@ -340,108 +458,221 @@ impl RobloxClient {
         let id = first["id"]
             .as_i64()
             .ok_or_else(|| anyhow!("Missing user id"))?;
-        let name = first["name"].as_str().unwrap_or(username).to_string();
+        let name = first["name"].as_str().unwrap_or(trimmed).to_string();
+
+        if let Ok(mut guard) = self.cache.write() {
+            evict_if_needed(&mut guard.username_ids, MAX_USERNAME_CACHE, USERNAME_TTL);
+            guard
+                .username_ids
+                .insert(cache_key, (Instant::now(), (id, name.clone())));
+        }
         Ok((id, name))
     }
 
-    /// Batch-fetch live online/in-game presence for up to 100 UserIDs at once.
+    async fn fetch_presence_chunk(
+        &self,
+        cookie: Option<&str>,
+        chunk: &[i64],
+    ) -> Result<Vec<UserPresence>> {
+        let mut req = self
+            .http
+            .post("https://presence.roblox.com/v1/presence/users")
+            .json(&json!({ "userIds": chunk }));
+        if let Some(c) = cookie {
+            req = req.header(header::COOKIE, Self::cookie_header(c));
+        }
+        let resp = req.send().await?;
+        if !resp.status().is_success() {
+            return Ok(Vec::new());
+        }
+        let v: Value = resp.json().await.unwrap_or(Value::Null);
+        let mut out = Vec::new();
+        if let Some(arr) = v["userPresences"].as_array() {
+            out.reserve(arr.len());
+            for item in arr {
+                if let Some(uid) = item["userId"].as_i64() {
+                    out.push(UserPresence {
+                        user_id: uid,
+                        presence_type: item["userPresenceType"].as_u64().unwrap_or(0) as u8,
+                        last_location: item["lastLocation"].as_str().map(String::from),
+                        place_id: item["placeId"].as_i64(),
+                        root_place_id: item["rootPlaceId"].as_i64(),
+                        game_id: item["gameId"].as_str().map(String::from),
+                        universe_id: item["universeId"].as_i64(),
+                        last_online: item["lastOnline"].as_str().map(String::from),
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Batch-fetch live online/in-game presence for arbitrary UserID counts (deduplicated, bounded parallel chunks).
     pub async fn get_presence_batch(
         &self,
         cookie: Option<&str>,
         user_ids: &[i64],
     ) -> Result<Vec<UserPresence>> {
-        if user_ids.is_empty() {
+        let unique = dedup_i64(user_ids);
+        if unique.is_empty() {
             return Ok(Vec::new());
         }
-        let mut all = Vec::new();
-        for chunk in user_ids.chunks(50) {
-            let mut req = self
-                .http
-                .post("https://presence.roblox.com/v1/presence/users")
-                .json(&json!({ "userIds": chunk }));
-            if let Some(c) = cookie {
-                req = req.header(header::COOKIE, Self::cookie_header(c));
-            }
-            let resp = req.send().await?;
-            if !resp.status().is_success() {
-                continue;
-            }
-            let v: Value = resp.json().await.unwrap_or(Value::Null);
-            if let Some(arr) = v["userPresences"].as_array() {
-                for item in arr {
-                    if let Some(uid) = item["userId"].as_i64() {
-                        all.push(UserPresence {
-                            user_id: uid,
-                            presence_type: item["userPresenceType"].as_u64().unwrap_or(0) as u8,
-                            last_location: item["lastLocation"].as_str().map(String::from),
-                            place_id: item["placeId"].as_i64(),
-                            root_place_id: item["rootPlaceId"].as_i64(),
-                            game_id: item["gameId"].as_str().map(String::from),
-                            universe_id: item["universeId"].as_i64(),
-                            last_online: item["lastOnline"].as_str().map(String::from),
-                        });
-                    }
-                }
+        if unique.len() <= 50 {
+            return self.fetch_presence_chunk(cookie, &unique).await;
+        }
+
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(4));
+        let cookie_owned = cookie.map(String::from);
+        let mut handles = Vec::new();
+        for chunk in unique.chunks(50) {
+            let client = self.clone();
+            let sem = Arc::clone(&semaphore);
+            let chunk_vec = chunk.to_vec();
+            let ck = cookie_owned.clone();
+            handles.push(tokio::spawn(async move {
+                let _permit = sem.acquire_owned().await.ok()?;
+                client
+                    .fetch_presence_chunk(ck.as_deref(), &chunk_vec)
+                    .await
+                    .ok()
+            }));
+        }
+
+        let mut all = Vec::with_capacity(unique.len());
+        for h in handles {
+            if let Ok(Some(part)) = h.await {
+                all.extend(part);
             }
         }
         Ok(all)
     }
 
-    /// Batch-fetch circular 150x150 avatar headshots from `thumbnails.roblox.com/v1/batch`.
-    pub async fn get_avatar_headshots(&self, user_ids: &[i64]) -> Result<HashMap<i64, String>> {
-        let mut map = HashMap::new();
-        if user_ids.is_empty() {
-            return Ok(map);
-        }
-        for chunk in user_ids.chunks(100) {
-            let payload: Vec<Value> = chunk
-                .iter()
-                .map(|&uid| {
-                    json!({
-                        "requestId": format!("{uid}:AvatarHeadShot:150x150:png:regular"),
-                        "type": "AvatarHeadShot",
-                        "targetId": uid,
-                        "size": "150x150",
-                        "format": "Png",
-                        "isCircular": true
-                    })
+    async fn fetch_avatar_headshot_chunk(&self, chunk: &[i64]) -> Result<Vec<(i64, String)>> {
+        let payload: Vec<Value> = chunk
+            .iter()
+            .map(|&uid| {
+                json!({
+                    "requestId": format!("{uid}:AvatarHeadShot:150x150:png:regular"),
+                    "type": "AvatarHeadShot",
+                    "targetId": uid,
+                    "size": "150x150",
+                    "format": "Png",
+                    "isCircular": true
                 })
-                .collect();
+            })
+            .collect();
 
-            let resp = self
-                .http
-                .post("https://thumbnails.roblox.com/v1/batch")
-                .json(&payload)
-                .send()
-                .await?;
-            if !resp.status().is_success() {
-                continue;
-            }
-            let v: Value = resp.json().await.unwrap_or(Value::Null);
-            if let Some(arr) = v["data"].as_array() {
-                for item in arr {
-                    if item["state"].as_str() == Some("Completed") {
-                        if let (Some(tid), Some(url)) =
-                            (item["targetId"].as_i64(), item["imageUrl"].as_str())
-                        {
-                            if !url.is_empty() {
-                                map.insert(tid, url.to_string());
-                            }
+        let resp = self
+            .http
+            .post("https://thumbnails.roblox.com/v1/batch")
+            .json(&payload)
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Ok(Vec::new());
+        }
+        let v: Value = resp.json().await.unwrap_or(Value::Null);
+        let mut out = Vec::new();
+        if let Some(arr) = v["data"].as_array() {
+            for item in arr {
+                if item["state"].as_str() == Some("Completed") {
+                    if let (Some(tid), Some(url)) =
+                        (item["targetId"].as_i64(), item["imageUrl"].as_str())
+                    {
+                        if !url.is_empty() {
+                            out.push((tid, url.to_string()));
                         }
                     }
                 }
             }
         }
+        Ok(out)
+    }
+
+    /// Batch-fetch circular 150x150 avatar headshots from `thumbnails.roblox.com/v1/batch` (TTL-cached).
+    pub async fn get_avatar_headshots(&self, user_ids: &[i64]) -> Result<HashMap<i64, String>> {
+        let unique = dedup_i64(user_ids);
+        let mut map = HashMap::with_capacity(unique.len());
+        if unique.is_empty() {
+            return Ok(map);
+        }
+
+        let mut missing = Vec::new();
+        if let Ok(guard) = self.cache.read() {
+            for uid in unique {
+                if let Some((ts, url)) = guard.avatar_headshots.get(&uid) {
+                    if ts.elapsed() < THUMBNAIL_TTL {
+                        map.insert(uid, url.clone());
+                        continue;
+                    }
+                }
+                missing.push(uid);
+            }
+        } else {
+            missing = unique;
+        }
+
+        if missing.is_empty() {
+            return Ok(map);
+        }
+
+        let mut fetched: Vec<(i64, String)> = Vec::new();
+        if missing.len() <= 100 {
+            fetched.extend(self.fetch_avatar_headshot_chunk(&missing).await?);
+        } else {
+            let semaphore = Arc::new(tokio::sync::Semaphore::new(4));
+            let mut handles = Vec::new();
+            for chunk in missing.chunks(100) {
+                let client = self.clone();
+                let sem = Arc::clone(&semaphore);
+                let chunk_vec = chunk.to_vec();
+                handles.push(tokio::spawn(async move {
+                    let _permit = sem.acquire_owned().await.ok()?;
+                    client.fetch_avatar_headshot_chunk(&chunk_vec).await.ok()
+                }));
+            }
+            for h in handles {
+                if let Ok(Some(part)) = h.await {
+                    fetched.extend(part);
+                }
+            }
+        }
+
+        if !fetched.is_empty() {
+            if let Ok(mut guard) = self.cache.write() {
+                evict_if_needed(
+                    &mut guard.avatar_headshots,
+                    MAX_THUMBNAIL_CACHE,
+                    THUMBNAIL_TTL,
+                );
+                let now = Instant::now();
+                for (uid, url) in &fetched {
+                    guard.avatar_headshots.insert(*uid, (now, url.clone()));
+                }
+            }
+            for (uid, url) in fetched {
+                map.insert(uid, url);
+            }
+        }
         Ok(map)
     }
 
-    /// Fetch game metadata (name, universeId) and icon URL for a Place ID.
+    /// Fetch game metadata (name, universeId) and icon URL for a Place ID (TTL-cached & parallelized).
     pub async fn get_game_details(
         &self,
         cookie: Option<&str>,
         place_id: i64,
     ) -> Result<(String, Option<i64>, Option<String>)> {
-        let mut name = format!("Place #{place_id}");
+        if let Ok(guard) = self.cache.read() {
+            if let Some((ts, cached)) = guard.game_details.get(&place_id) {
+                if ts.elapsed() < GAME_DETAILS_TTL {
+                    return Ok(cached.clone());
+                }
+            }
+        }
+
+        let fallback_name = format!("Place #{place_id}");
+        let mut name = fallback_name.clone();
         let mut universe_id: Option<i64> = None;
 
         // First try universe lookup (works unauthenticated!)
@@ -460,15 +691,12 @@ impl RobloxClient {
             }
         }
 
-        if let Some(uid) = universe_id {
-            if let Ok(resp) = self
-                .http
-                .get(format!(
-                    "https://games.roblox.com/v1/games?universeIds={uid}"
-                ))
-                .send()
-                .await
-            {
+        let icon_url = if let Some(uid) = universe_id {
+            let game_url = format!("https://games.roblox.com/v1/games?universeIds={uid}");
+            let uid_slice = [uid];
+            let (game_resp, icon_map) =
+                tokio::join!(self.http.get(&game_url).send(), self.get_game_icons(&uid_slice));
+            if let Ok(resp) = game_resp {
                 if resp.status().is_success() {
                     if let Ok(v) = resp.json::<Value>().await {
                         if let Some(g) = v["data"].as_array().and_then(|a| a.first()) {
@@ -479,6 +707,7 @@ impl RobloxClient {
                     }
                 }
             }
+            icon_map.ok().and_then(|mut m| m.remove(&uid))
         } else if let Some(c) = cookie {
             if let Ok(resp) = self
                 .http
@@ -500,43 +729,95 @@ impl RobloxClient {
                     }
                 }
             }
-        }
-
-        let icon_url = if let Some(uid) = universe_id {
-            self.get_game_icons(&[uid])
-                .await
-                .ok()
-                .and_then(|mut m| m.remove(&uid))
+            if let Some(uid) = universe_id {
+                self.get_game_icons(&[uid])
+                    .await
+                    .ok()
+                    .and_then(|mut m| m.remove(&uid))
+            } else {
+                None
+            }
         } else {
             None
         };
 
-        Ok((name, universe_id, icon_url))
+        let result = (name, universe_id, icon_url);
+        // Only cache resolved results so transient network hiccups aren't pinned in cache.
+        if result.1.is_some() || result.0 != fallback_name {
+            if let Ok(mut guard) = self.cache.write() {
+                evict_if_needed(
+                    &mut guard.game_details,
+                    MAX_GAME_DETAILS_CACHE,
+                    GAME_DETAILS_TTL,
+                );
+                guard
+                    .game_details
+                    .insert(place_id, (Instant::now(), result.clone()));
+            }
+        }
+        Ok(result)
     }
 
     pub async fn get_game_icons(&self, universe_ids: &[i64]) -> Result<HashMap<i64, String>> {
-        let mut map = HashMap::new();
-        if universe_ids.is_empty() {
+        let unique = dedup_i64(universe_ids);
+        let mut map = HashMap::with_capacity(unique.len());
+        if unique.is_empty() {
             return Ok(map);
         }
-        let ids: Vec<String> = universe_ids.iter().map(|i| i.to_string()).collect();
-        let url = format!(
-            "https://thumbnails.roblox.com/v1/games/icons?universeIds={}&size=256x256&format=Png&isCircular=false",
-            ids.join(",")
-        );
-        let resp = self.http.get(&url).send().await?;
-        if resp.status().is_success() {
-            let v: Value = resp.json().await.unwrap_or(Value::Null);
-            if let Some(arr) = v["data"].as_array() {
-                for item in arr {
-                    if let (Some(tid), Some(u)) =
-                        (item["targetId"].as_i64(), item["imageUrl"].as_str())
-                    {
-                        if !u.is_empty() {
-                            map.insert(tid, u.to_string());
+
+        let mut missing = Vec::new();
+        if let Ok(guard) = self.cache.read() {
+            for uid in unique {
+                if let Some((ts, url)) = guard.game_icons.get(&uid) {
+                    if ts.elapsed() < THUMBNAIL_TTL {
+                        map.insert(uid, url.clone());
+                        continue;
+                    }
+                }
+                missing.push(uid);
+            }
+        } else {
+            missing = unique;
+        }
+
+        if missing.is_empty() {
+            return Ok(map);
+        }
+
+        let mut fetched: Vec<(i64, String)> = Vec::new();
+        for chunk in missing.chunks(100) {
+            let ids: Vec<String> = chunk.iter().map(|i| i.to_string()).collect();
+            let url = format!(
+                "https://thumbnails.roblox.com/v1/games/icons?universeIds={}&size=256x256&format=Png&isCircular=false",
+                ids.join(",")
+            );
+            let resp = self.http.get(&url).send().await?;
+            if resp.status().is_success() {
+                let v: Value = resp.json().await.unwrap_or(Value::Null);
+                if let Some(arr) = v["data"].as_array() {
+                    for item in arr {
+                        if let (Some(tid), Some(u)) =
+                            (item["targetId"].as_i64(), item["imageUrl"].as_str())
+                        {
+                            if !u.is_empty() {
+                                fetched.push((tid, u.to_string()));
+                            }
                         }
                     }
                 }
+            }
+        }
+
+        if !fetched.is_empty() {
+            if let Ok(mut guard) = self.cache.write() {
+                evict_if_needed(&mut guard.game_icons, MAX_THUMBNAIL_CACHE, THUMBNAIL_TTL);
+                let now = Instant::now();
+                for (tid, url) in &fetched {
+                    guard.game_icons.insert(*tid, (now, url.clone()));
+                }
+            }
+            for (tid, url) in fetched {
+                map.insert(tid, url);
             }
         }
         Ok(map)
@@ -617,8 +898,8 @@ impl RobloxClient {
         Ok(items)
     }
 
-    /// Fetch a page of public or private servers for a Place ID.
-    pub async fn get_servers(
+    /// Internal server-page fetch without redundant game-details metadata lookups.
+    async fn fetch_servers_page_raw(
         &self,
         cookie: Option<&str>,
         place_id: i64,
@@ -626,7 +907,7 @@ impl RobloxClient {
         cursor: Option<&str>,
         exclude_full: bool,
         private_servers: bool,
-    ) -> Result<ServerPageResponse> {
+    ) -> Result<(Vec<ServerEntry>, Option<String>, Option<String>)> {
         let sort = if sort_asc { "Asc" } else { "Desc" };
         let mut url = if private_servers {
             format!(
@@ -646,8 +927,7 @@ impl RobloxClient {
             req = req.header(header::COOKIE, Self::cookie_header(c));
         }
 
-        let (resp, details) = tokio::join!(req.send(), self.get_game_details(cookie, place_id));
-        let resp = resp.context("Failed to fetch Roblox servers")?;
+        let resp = req.send().await.context("Failed to fetch Roblox servers")?;
         if !resp.status().is_success() {
             bail!(
                 "Roblox server list error (HTTP {})",
@@ -658,6 +938,7 @@ impl RobloxClient {
         let mut servers = Vec::new();
 
         if let Some(arr) = v["data"].as_array() {
+            servers.reserve(arr.len());
             for s in arr {
                 if private_servers {
                     let id = s["vipServerId"]
@@ -706,6 +987,36 @@ impl RobloxClient {
             }
         }
 
+        Ok((
+            servers,
+            v["nextPageCursor"].as_str().map(String::from),
+            v["previousPageCursor"].as_str().map(String::from),
+        ))
+    }
+
+    /// Fetch a page of public or private servers for a Place ID.
+    pub async fn get_servers(
+        &self,
+        cookie: Option<&str>,
+        place_id: i64,
+        sort_asc: bool,
+        cursor: Option<&str>,
+        exclude_full: bool,
+        private_servers: bool,
+    ) -> Result<ServerPageResponse> {
+        let (page_res, details) = tokio::join!(
+            self.fetch_servers_page_raw(
+                cookie,
+                place_id,
+                sort_asc,
+                cursor,
+                exclude_full,
+                private_servers
+            ),
+            self.get_game_details(cookie, place_id)
+        );
+        let (servers, next_page_cursor, previous_page_cursor) = page_res?;
+
         let (game_name, game_icon) = match details {
             Ok((n, _, icon)) => (Some(n), icon),
             Err(_) => (None, None),
@@ -715,8 +1026,8 @@ impl RobloxClient {
             place_id,
             game_name,
             game_icon,
-            next_page_cursor: v["nextPageCursor"].as_str().map(String::from),
-            previous_page_cursor: v["previousPageCursor"].as_str().map(String::from),
+            next_page_cursor,
+            previous_page_cursor,
             servers,
         })
     }
@@ -732,15 +1043,15 @@ impl RobloxClient {
         let mut cursor: Option<String> = None;
         let mut candidates: Vec<ServerEntry> = Vec::new();
         for _ in 0..page_count.clamp(1, 8) {
-            let page = self
-                .get_servers(cookie, place_id, lowest, cursor.as_deref(), true, false)
+            let (servers, next_cursor, _) = self
+                .fetch_servers_page_raw(cookie, place_id, lowest, cursor.as_deref(), true, false)
                 .await?;
             candidates.extend(
-                page.servers
+                servers
                     .into_iter()
                     .filter(|s| s.playing < s.max_players && !s.id.is_empty()),
             );
-            cursor = page.next_page_cursor;
+            cursor = next_cursor;
             if cursor.is_none() || (lowest && !candidates.is_empty()) {
                 break;
             }
@@ -761,13 +1072,22 @@ impl RobloxClient {
         }
     }
 
-    /// Resolve a Roblox server's IP, geographic region, and live ICMP ping.
+    /// Resolve a Roblox server's IP, geographic region, and live ICMP ping (TTL-cached).
     pub async fn resolve_server_region(
         &self,
         cookie: &str,
         place_id: i64,
         job_id: &str,
     ) -> Result<(Option<String>, String, Option<u32>)> {
+        let cache_key = (place_id, job_id.to_string());
+        if let Ok(guard) = self.cache.read() {
+            if let Some((ts, cached)) = guard.server_regions.get(&cache_key) {
+                if ts.elapsed() < SERVER_REGION_TTL {
+                    return Ok(cached.clone());
+                }
+            }
+        }
+
         let resp = self
             .http
             .post("https://gamejoin.roblox.com/v1/join-game-instance")
@@ -800,30 +1120,65 @@ impl RobloxClient {
         let ping_ip = ip_str.clone();
         let ping_task = tokio::task::spawn_blocking(move || crate::win32::icmp_ping_ms(&ping_ip, 500));
 
-        let geo_resp = self
-            .http
-            .get(format!("http://ip-api.com/json/{ip_str}"))
-            .send()
-            .await;
+        let cached_region = self.cache.read().ok().and_then(|guard| {
+            guard
+                .ip_regions
+                .get(&ip_str)
+                .filter(|(ts, _)| ts.elapsed() < IP_REGION_TTL)
+                .map(|(_, r)| r.clone())
+        });
 
-        let region = match geo_resp {
-            Ok(r) if r.status().is_success() => {
-                let g: Value = r.json().await.unwrap_or(Value::Null);
-                let city = g["city"].as_str().unwrap_or("");
-                let cc = g["countryCode"].as_str().unwrap_or("");
-                if !city.is_empty() && !cc.is_empty() {
-                    format!("{city}, {cc}")
-                } else if !cc.is_empty() {
-                    cc.to_string()
-                } else {
-                    "Unknown Region".to_string()
+        let region = if let Some(r) = cached_region {
+            r
+        } else {
+            let geo_resp = self
+                .http
+                .get(format!(
+                    "http://ip-api.com/json/{ip_str}?fields=status,city,countryCode"
+                ))
+                .send()
+                .await;
+
+            let resolved = match geo_resp {
+                Ok(r) if r.status().is_success() => {
+                    let g: Value = r.json().await.unwrap_or(Value::Null);
+                    let city = g["city"].as_str().unwrap_or("");
+                    let cc = g["countryCode"].as_str().unwrap_or("");
+                    if !city.is_empty() && !cc.is_empty() {
+                        format!("{city}, {cc}")
+                    } else if !cc.is_empty() {
+                        cc.to_string()
+                    } else {
+                        "Unknown Region".to_string()
+                    }
+                }
+                _ => "Lookup Failed".to_string(),
+            };
+
+            if resolved != "Lookup Failed" && resolved != "Unknown Region" {
+                if let Ok(mut guard) = self.cache.write() {
+                    evict_if_needed(&mut guard.ip_regions, MAX_IP_REGION_CACHE, IP_REGION_TTL);
+                    guard
+                        .ip_regions
+                        .insert(ip_str.clone(), (Instant::now(), resolved.clone()));
                 }
             }
-            _ => "Lookup Failed".to_string(),
+            resolved
         };
 
         let ping = ping_task.await.ok().flatten();
-        Ok((Some(ip_str), region, ping))
+        let out = (Some(ip_str), region, ping);
+        if let Ok(mut guard) = self.cache.write() {
+            evict_if_needed(
+                &mut guard.server_regions,
+                MAX_SERVER_REGION_CACHE,
+                SERVER_REGION_TTL,
+            );
+            guard
+                .server_regions
+                .insert(cache_key, (Instant::now(), out.clone()));
+        }
+        Ok(out)
     }
 
     // ---------- Account Utilities ----------
@@ -894,8 +1249,12 @@ impl RobloxClient {
     }
 
     pub async fn send_friend_request(&self, cookie: &str, target_username: &str) -> Result<String> {
-        let (target_id, resolved_name) = self.resolve_username_to_id(target_username).await?;
-        let csrf = self.get_csrf_token(cookie).await?;
+        let (target_res, csrf_res) = tokio::join!(
+            self.resolve_username_to_id(target_username),
+            self.get_csrf_token(cookie)
+        );
+        let (target_id, resolved_name) = target_res?;
+        let csrf = csrf_res?;
         let resp = self
             .http
             .post(format!(
@@ -920,8 +1279,12 @@ impl RobloxClient {
         target_username: &str,
         unblock: bool,
     ) -> Result<String> {
-        let (target_id, resolved_name) = self.resolve_username_to_id(target_username).await?;
-        let csrf = self.get_csrf_token(cookie).await?;
+        let (target_res, csrf_res) = tokio::join!(
+            self.resolve_username_to_id(target_username),
+            self.get_csrf_token(cookie)
+        );
+        let (target_id, resolved_name) = target_res?;
+        let csrf = csrf_res?;
         let action = if unblock { "unblock" } else { "block" };
         let resp = self
             .http
@@ -1013,5 +1376,26 @@ impl RobloxClient {
             bail!("Quick Login confirmation failed: {body}");
         }
         Ok(format!("Approved Quick Login for {device} ({loc})"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dedup_i64_preserves_order_and_drops_non_positive() {
+        assert_eq!(dedup_i64(&[0, -5, 42, 7, 42, 9, 7, 1]), vec![42, 7, 9, 1]);
+    }
+
+    #[test]
+    fn evict_if_needed_bounds_cache_size() {
+        let mut map: HashMap<i64, (Instant, String)> = HashMap::new();
+        let now = Instant::now();
+        for i in 0..10 {
+            map.insert(i, (now, format!("v{i}")));
+        }
+        evict_if_needed(&mut map, 10, Duration::from_secs(60));
+        assert_eq!(map.len(), 5);
     }
 }

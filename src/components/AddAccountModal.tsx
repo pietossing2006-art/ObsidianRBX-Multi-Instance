@@ -217,10 +217,10 @@ export const AddAccountModal: React.FC<Props> = ({
                   setTab(item.id);
                   setError(null);
                 }}
-                className={`py-2 px-2 rounded-xl text-xs font-medium flex items-center justify-center gap-1.5 transition-all ${
+                className={`py-2 px-2 rounded-xl text-xs font-medium flex items-center justify-center gap-1.5 border transition-all ${
                   active
-                    ? "bg-violet-600/30 text-white border border-violet-400/35"
-                    : "text-zinc-400 hover:text-zinc-200 border border-transparent"
+                    ? "accent-tab-active"
+                    : "text-zinc-400 hover:text-zinc-200 border-transparent"
                 }`}
               >
                 <Icon className="w-3.5 h-3.5" />
@@ -234,7 +234,7 @@ export const AddAccountModal: React.FC<Props> = ({
           <div className="space-y-4">
             <div className="p-4 rounded-2xl bg-white/[0.025] border border-white/[0.06] text-xs text-zinc-300 leading-relaxed">
               Opens a clean, isolated <strong>Windows WebView2</strong> sign-in window directly on{" "}
-              <code className="text-violet-300">roblox.com/login</code> (no 300 MB Chromium download).
+              <code className="text-accent">roblox.com/login</code> (no 300 MB Chromium download).
               Sign in normally — ObsidianRBX automatically captures your{" "}
               <code className="text-zinc-200">.ROBLOSECURITY</code> session once signed in.
             </div>
@@ -249,9 +249,9 @@ export const AddAccountModal: React.FC<Props> = ({
             </div>
 
             {loginOpen ? (
-              <div className="p-4 rounded-2xl bg-violet-500/12 border border-violet-400/30 flex items-center justify-between gap-3">
-                <div className="flex items-center gap-2.5 text-xs text-violet-200">
-                  <Loader2 className="w-4 h-4 animate-spin text-violet-300" />
+              <div className="p-4 rounded-2xl bg-accent-soft border border-accent flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 text-xs text-accent">
+                  <Loader2 className="w-4 h-4 animate-spin text-accent" />
                   <span>Waiting for Roblox sign-in inside the popup window...</span>
                 </div>
                 <button
@@ -353,9 +353,9 @@ export const AddAccountModal: React.FC<Props> = ({
 
         {tab === "ram" && (
           <form onSubmit={handleImportRam} className="space-y-3.5">
-            <div className="p-3.5 rounded-2xl bg-violet-500/8 border border-violet-400/20 text-xs text-zinc-300 leading-relaxed">
+            <div className="p-3.5 rounded-2xl bg-accent-soft border border-accent text-xs text-zinc-300 leading-relaxed">
               Directly decrypts legacy <strong>Roblox Account Manager</strong>{" "}
-              <code className="text-violet-300">AccountData.json</code> vaults in pure Rust
+              <code className="text-accent">AccountData.json</code> vaults in pure Rust
               (supports Windows DPAPI, libsodium Argon2i+SecretBox password vaults, and plaintext
               JSON) without touching your original RAM folder.
             </div>

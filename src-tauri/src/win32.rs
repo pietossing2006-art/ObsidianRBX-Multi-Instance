@@ -1,24 +1,25 @@
 use crate::models::{Account, RunningInstance, SystemProtectionStatus, WindowGeometry};
 use anyhow::{anyhow, bail, Result};
 use regex::Regex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(windows)]
 use std::os::windows::fs::OpenOptionsExt;
 
 #[cfg(windows)]
-use windows::core::{w, PCWSTR, PWSTR};
+use windows::core::{w, PCWSTR};
 #[cfg(windows)]
-use windows::Win32::Foundation::{CloseHandle, BOOL, HANDLE, HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{
+    CloseHandle, BOOL, FILETIME, HANDLE, HWND, LPARAM, RECT, UNICODE_STRING,
+};
 #[cfg(windows)]
 use windows::Win32::NetworkManagement::IpHelper::{
     IcmpCloseHandle, IcmpCreateFile, IcmpSendEcho, ICMP_ECHO_REPLY,
 };
-#[cfg(windows)]
-use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 #[cfg(windows)]
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -31,20 +32,77 @@ use windows::Win32::System::Registry::{
 };
 #[cfg(windows)]
 use windows::Win32::System::Threading::{
-    CreateMutexW, OpenProcess, TerminateProcess, PEB, PROCESS_BASIC_INFORMATION,
-    PROCESS_QUERY_INFORMATION, PROCESS_TERMINATE, PROCESS_VM_READ, RTL_USER_PROCESS_PARAMETERS,
+    CreateMutexW, GetProcessTimes, OpenProcess, TerminateProcess,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
 };
 #[cfg(windows)]
 use windows::Win32::UI::Shell::ShellExecuteW;
 #[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-    IsWindowVisible, MoveWindow, SetForegroundWindow, ShowWindow, SystemParametersInfoW,
+    EnumWindows, GetWindowPlacement, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
+    IsIconic, IsWindowVisible, MoveWindow, SetForegroundWindow, ShowWindow, SystemParametersInfoW,
     SPI_GETWORKAREA, SW_RESTORE, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    WINDOWPLACEMENT,
 };
 
 #[cfg(windows)]
-use windows::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
+use windows::Wdk::System::Threading::{NtQueryInformationProcess, ProcessCommandLineInformation};
+
+/// Rich internal snapshot of a running `RobloxPlayerBeta.exe` instance for Watchdog correlation.
+#[derive(Debug, Clone)]
+pub(crate) struct RobloxProcessProbe {
+    pub instance: RunningInstance,
+    pub created_at: Option<SystemTime>,
+}
+
+/// Snapshot of Roblox game processes plus whether any known Roblox bootstrapper is currently active.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RobloxProcessScan {
+    pub probes: Vec<RobloxProcessProbe>,
+    pub bootstrapper_running: bool,
+}
+
+#[cfg(windows)]
+struct OwnedHandle(HANDLE);
+
+#[cfg(windows)]
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+#[derive(Debug, Clone)]
+struct CachedProcCmd {
+    creation_ft: u64,
+    tracker_id: Option<String>,
+    is_game_proc: bool,
+    is_helper_proc: bool,
+    command_line_present: bool,
+}
+
+#[cfg(windows)]
+fn proc_cmd_cache() -> &'static Mutex<HashMap<u32, CachedProcCmd>> {
+    static CACHE: OnceLock<Mutex<HashMap<u32, CachedProcCmd>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct CachedVersionDir {
+    checked_at: Instant,
+    dir: Option<PathBuf>,
+}
+
+fn version_dir_cache() -> &'static Mutex<Option<CachedVersionDir>> {
+    static CACHE: OnceLock<Mutex<Option<CachedVersionDir>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+const VERSION_DIR_CACHE_TTL: Duration = Duration::from_secs(60);
 
 /// Holds OS-level handles for Multi-Roblox (`ROBLOX_singletonMutex`) and Error 773 cookie lock.
 pub struct ProtectionManager {
@@ -175,8 +233,34 @@ impl Drop for ProtectionManager {
     }
 }
 
-/// Detect the active Roblox `version-*` directory containing `RobloxPlayerBeta.exe`.
+/// Detect the active Roblox `version-*` directory containing `RobloxPlayerBeta.exe`
+/// (supporting official Roblox, Fishstrap, and Bloxstrap), cached briefly to avoid repeated disk walks.
 pub fn detect_roblox_version_dir() -> Option<PathBuf> {
+    if let Ok(guard) = version_dir_cache().lock() {
+        if let Some(ref cached) = *guard {
+            if cached.checked_at.elapsed() < VERSION_DIR_CACHE_TTL {
+                match &cached.dir {
+                    Some(dir) if dir.join("RobloxPlayerBeta.exe").exists() => {
+                        return Some(dir.clone());
+                    }
+                    None => return None,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let found = detect_roblox_version_dir_uncached();
+    if let Ok(mut guard) = version_dir_cache().lock() {
+        *guard = Some(CachedVersionDir {
+            checked_at: Instant::now(),
+            dir: found.clone(),
+        });
+    }
+    found
+}
+
+fn detect_roblox_version_dir_uncached() -> Option<PathBuf> {
     #[cfg(windows)]
     {
         if let Some(reg_path) = read_roblox_default_icon_registry() {
@@ -189,14 +273,17 @@ pub fn detect_roblox_version_dir() -> Option<PathBuf> {
         }
     }
 
-    let mut search_roots = Vec::new();
+    let mut search_roots = Vec::with_capacity(5);
     if let Some(local_app) = std::env::var_os("LOCALAPPDATA") {
-        search_roots.push(PathBuf::from(local_app).join("Roblox").join("Versions"));
+        let local = PathBuf::from(local_app);
+        search_roots.push(local.join("Roblox").join("Versions"));
+        search_roots.push(local.join("Fishstrap").join("Versions"));
+        search_roots.push(local.join("Bloxstrap").join("Versions"));
     }
     search_roots.push(PathBuf::from(r"C:\Program Files (x86)\Roblox\Versions"));
     search_roots.push(PathBuf::from(r"C:\Program Files\Roblox\Versions"));
 
-    let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
+    let mut newest: Option<(SystemTime, PathBuf)> = None;
     for root in search_roots {
         if let Ok(entries) = std::fs::read_dir(&root) {
             for entry in entries.flatten() {
@@ -205,7 +292,7 @@ pub fn detect_roblox_version_dir() -> Option<PathBuf> {
                     let mtime = entry
                         .metadata()
                         .and_then(|m| m.modified())
-                        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                        .unwrap_or(UNIX_EPOCH);
                     if newest.as_ref().map(|(t, _)| mtime > *t).unwrap_or(true) {
                         newest = Some((mtime, path));
                     }
@@ -284,71 +371,212 @@ pub fn launch_roblox_uri(uri: &str) -> Result<()> {
     }
 }
 
-fn tracker_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"-b\s+(\d+)").unwrap())
+/// Extract a numeric `BrowserTrackerID` from any Roblox / Fishstrap / Bloxstrap command line:
+/// - `-b 123456789012`, `-b=123456789012`, `-b "123456789012"`
+/// - `--browserTrackerId 123456789012`, `--browserTrackerId=123456789012`
+/// - `browsertrackerid:123456789012` (direct `roblox-player:` protocol URI)
+/// - `browserTrackerId=123456789012` / `browserTrackerId%3D123456789012` / `browserTrackerId%253D123456789012`
+pub(crate) fn extract_browser_tracker_id(cmd: &str) -> Option<String> {
+    static TRACKER_RE: OnceLock<Regex> = OnceLock::new();
+    let re = TRACKER_RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)(?:(?:^|[\s"+&?;/])(?:-b|--browsertrackerid)(?:=|\s+)["']?(\d{4,})|browsertrackerid(?::|=|%3d|%253d)(\d{4,}))"#,
+        )
+        .unwrap()
+    });
+    re.captures(cmd)
+        .and_then(|cap| cap.get(1).or_else(|| cap.get(2)))
+        .map(|m| m.as_str().to_string())
 }
 
-/// Enumerate all running `RobloxPlayerBeta.exe` processes, extract `-b <BrowserTrackerID>` from PEB,
-/// match them to vault accounts, and read window rectangles + memory usage.
+/// Returns true if a `RobloxPlayerBeta.exe` command line belongs to an actual game client launch
+/// (classic CLI flags, Bloxstrap/Fishstrap flags, or direct `roblox-player:` protocol URI).
+pub(crate) fn is_roblox_game_command_line(cmd: &str) -> bool {
+    if is_roblox_helper_command_line(cmd) {
+        return false;
+    }
+    let lower = cmd.to_ascii_lowercase();
+    lower.contains(" -t ")
+        || lower.contains(" -j ")
+        || lower.contains(" -b ")
+        || lower.contains(" -b=")
+        || lower.contains("--play")
+        || lower.contains("--app")
+        || lower.contains("--browsertrackerid")
+        || lower.contains("roblox-player:")
+        || lower.contains("launchmode:")
+        || lower.contains("browsertrackerid:")
+        || lower.contains("placelauncherurl:")
+        || lower.contains("gameinfo:")
+}
+
+/// Returns true if a command line explicitly belongs to a crash handler / auxiliary subprocess.
+pub(crate) fn is_roblox_helper_command_line(cmd: &str) -> bool {
+    let lower = cmd.to_ascii_lowercase();
+    lower.contains("--crashpad")
+        || lower.contains("--crashcounter")
+        || lower.contains("--type=")
+        || lower.contains("robloxcrashhandler")
+}
+
+/// Zero-allocation ASCII case-insensitive comparison against a NUL-terminated UTF-16 slice.
+pub(crate) fn utf16_eq_ignore_ascii_case(wide: &[u16], ascii: &str) -> bool {
+    let bytes = ascii.as_bytes();
+    let mut i = 0usize;
+    while i < wide.len() && wide[i] != 0 {
+        if i >= bytes.len() {
+            return false;
+        }
+        let c = wide[i];
+        if c > 0x7f || (c as u8).to_ascii_lowercase() != bytes[i].to_ascii_lowercase() {
+            return false;
+        }
+        i += 1;
+    }
+    i == bytes.len()
+}
+
+/// Enumerate all running `RobloxPlayerBeta.exe` processes, extract `BrowserTrackerID` using
+/// kernel `ProcessCommandLineInformation` (no `PROCESS_VM_READ`), match them to vault accounts,
+/// and read window rectangles (including minimized windows) + memory usage.
 pub fn list_roblox_instances(accounts: &[Account]) -> Vec<RunningInstance> {
+    probe_roblox_instances(accounts)
+        .probes
+        .into_iter()
+        .map(|p| p.instance)
+        .collect()
+}
+
+/// Snapshot running `RobloxPlayerBeta.exe` PIDs that were clearly created *before* `cutoff`
+/// (i.e. pre-existing instances from earlier launches). Any process created at or after `cutoff`
+/// is excluded so a brand-new direct `roblox-player:` launch that spawns before `register_launch`
+/// runs is never falsely blacklisted.
+pub(crate) fn current_preexisting_roblox_pids(cutoff: SystemTime) -> HashSet<u32> {
+    #[cfg(windows)]
+    {
+        let (pids, _) = scan_roblox_pids_and_bootstrappers();
+        filter_preexisting_pids(
+            pids.into_iter()
+                .map(|pid| (pid, read_process_creation_time(pid))),
+            cutoff,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cutoff;
+        HashSet::new()
+    }
+}
+
+/// Pure helper selecting only PIDs whose observed creation timestamp is strictly older than `cutoff`.
+pub(crate) fn filter_preexisting_pids<I>(entries: I, cutoff: SystemTime) -> HashSet<u32>
+where
+    I: IntoIterator<Item = (u32, Option<SystemTime>)>,
+{
+    entries
+        .into_iter()
+        .filter_map(|(pid, created)| match created {
+            Some(ts) if ts < cutoff => Some(pid),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Rich process scan used by the Watchdog and `list_roblox_instances`.
+pub(crate) fn probe_roblox_instances(accounts: &[Account]) -> RobloxProcessScan {
     #[cfg(not(windows))]
     {
         let _ = accounts;
-        return Vec::new();
+        return RobloxProcessScan::default();
     }
 
     #[cfg(windows)]
     {
-        let pids = find_process_ids_by_name("RobloxPlayerBeta.exe");
-        let windows_by_pid = collect_visible_windows_by_pid();
+        let (pids, bootstrapper_running) = scan_roblox_pids_and_bootstrappers();
+        if pids.is_empty() {
+            // Prune command-line cache when no Roblox processes are alive
+            if let Ok(mut cache) = proc_cmd_cache().lock() {
+                if !cache.is_empty() {
+                    cache.clear();
+                }
+            }
+            return RobloxProcessScan {
+                probes: Vec::new(),
+                bootstrapper_running,
+            };
+        }
 
-        let mut results = Vec::new();
+        // Only query windows belonging to actual RobloxPlayerBeta.exe PIDs
+        let windows_by_pid = collect_windows_for_pids(&pids);
+
+        // Build fast tracker -> account index lookup once when accounts exist
+        let tracker_to_account: HashMap<&str, &Account> = accounts
+            .iter()
+            .filter(|a| !a.browser_tracker_id.is_empty())
+            .map(|a| (a.browser_tracker_id.as_str(), a))
+            .collect();
+
+        // Prune dead PIDs from the command-line cache
+        if let Ok(mut cache) = proc_cmd_cache().lock() {
+            cache.retain(|pid, _| pids.contains(pid));
+        }
+
+        let mut probes = Vec::with_capacity(pids.len());
         for pid in pids {
-            let cmd = read_process_command_line(pid);
-            let tracker_id = cmd.as_deref().and_then(|c| {
-                tracker_regex()
-                    .captures(c)
-                    .and_then(|cap| cap.get(1))
-                    .map(|m| m.as_str().to_string())
-            });
-
-            // Skip helper subprocesses that have neither a visible window nor launch args
+            let info = inspect_roblox_process(pid);
             let win_info = windows_by_pid.get(&pid);
-            let is_game_proc = cmd
-                .as_deref()
-                .map(|c| c.contains("-t ") || c.contains("-j ") || c.contains("-b "))
-                .unwrap_or(false);
-            if !is_game_proc && win_info.is_none() {
+
+            if info.is_helper_proc && win_info.is_none() {
                 continue;
             }
 
-            let matched = tracker_id.as_deref().and_then(|tid| {
-                accounts
-                    .iter()
-                    .find(|a| !a.browser_tracker_id.is_empty() && a.browser_tracker_id == tid)
-            });
+            // Include if it has game launch args, OR a visible/minimized window, OR if command-line
+            // inspection was blocked while the client is already allocating game memory (>= 40 MB).
+            let include = info.is_game_proc
+                || win_info.is_some()
+                || (!info.command_line_present && info.memory_mb >= 40);
+            if !include {
+                continue;
+            }
 
-            let memory_mb = read_process_working_set_mb(pid);
+            let matched = info
+                .tracker_id
+                .as_deref()
+                .and_then(|tid| tracker_to_account.get(tid).copied());
+
             let (hwnd, title, rect) = match win_info {
-                Some((h, t, r)) => (h.0 as isize, t.clone(), Some(r.clone())),
+                Some(w) => (
+                    w.hwnd.0 as isize,
+                    if w.title.is_empty() {
+                        "Roblox".to_string()
+                    } else {
+                        w.title.clone()
+                    },
+                    Some(w.rect.clone()),
+                ),
                 None => (0, "Roblox (Loading...)".to_string(), None),
             };
 
-            results.push(RunningInstance {
-                pid,
-                hwnd,
-                window_title: title,
-                memory_mb,
-                tracker_id,
-                account_id: matched.map(|a| a.id.clone()),
-                username: matched.map(|a| a.username.clone()),
-                rect,
-                command_line_present: cmd.is_some(),
+            probes.push(RobloxProcessProbe {
+                instance: RunningInstance {
+                    pid,
+                    hwnd,
+                    window_title: title,
+                    memory_mb: info.memory_mb,
+                    tracker_id: info.tracker_id,
+                    account_id: matched.map(|a| a.id.clone()),
+                    username: matched.map(|a| a.username.clone()),
+                    rect,
+                    command_line_present: info.command_line_present,
+                },
+                created_at: info.created_at,
             });
         }
-        results.sort_by_key(|r| r.pid);
-        results
+        probes.sort_by_key(|p| p.instance.pid);
+        RobloxProcessScan {
+            probes,
+            bootstrapper_running,
+        }
     }
 }
 
@@ -359,16 +587,12 @@ pub fn close_instances_by_tracker(tracker_id: &str) -> usize {
     }
     #[cfg(windows)]
     {
+        let (pids, _) = scan_roblox_pids_and_bootstrappers();
         let mut closed = 0;
-        for pid in find_process_ids_by_name("RobloxPlayerBeta.exe") {
-            if let Some(cmd) = read_process_command_line(pid) {
-                if let Some(cap) = tracker_regex().captures(&cmd) {
-                    if cap.get(1).map(|m| m.as_str()) == Some(tracker_id) {
-                        if kill_process(pid).is_ok() {
-                            closed += 1;
-                        }
-                    }
-                }
+        for pid in pids {
+            let info = inspect_roblox_process(pid);
+            if info.tracker_id.as_deref() == Some(tracker_id) && kill_process(pid).is_ok() {
+                closed += 1;
             }
         }
         closed
@@ -379,14 +603,56 @@ pub fn close_instances_by_tracker(tracker_id: &str) -> usize {
     }
 }
 
+/// Terminate a specific `RobloxPlayerBeta.exe` PID only after verifying it is still Roblox,
+/// matches its recorded creation timestamp (protecting against OS PID reuse), and does not
+/// belong to a different account's `BrowserTrackerID`.
+pub(crate) fn close_roblox_pid_verified(
+    pid: u32,
+    expected_created_at: Option<SystemTime>,
+    expected_tracker_id: &str,
+) -> bool {
+    #[cfg(windows)]
+    {
+        let (pids, _) = scan_roblox_pids_and_bootstrappers();
+        if !pids.contains(&pid) {
+            return false;
+        }
+        let info = inspect_roblox_process(pid);
+
+        // Never kill a process that explicitly advertises a DIFFERENT account's tracker ID.
+        if let Some(ref actual_tid) = info.tracker_id {
+            if !expected_tracker_id.is_empty() && actual_tid != expected_tracker_id {
+                return false;
+            }
+        }
+
+        // Verify creation timestamp matches within 2 seconds to prevent PID-reuse mistakes.
+        if let (Some(expected), Some(actual)) = (expected_created_at, info.created_at) {
+            let skew = actual
+                .duration_since(expected)
+                .or_else(|_| expected.duration_since(actual))
+                .unwrap_or(Duration::from_secs(999));
+            if skew > Duration::from_secs(2) {
+                return false;
+            }
+        }
+
+        kill_process(pid).is_ok()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (pid, expected_created_at, expected_tracker_id);
+        false
+    }
+}
+
 pub fn kill_process(pid: u32) -> Result<()> {
     #[cfg(windows)]
     unsafe {
         let handle = OpenProcess(PROCESS_TERMINATE, false, pid)
             .map_err(|e| anyhow!("OpenProcess({pid}) failed: {e}"))?;
-        let res = TerminateProcess(handle, 1);
-        let _ = CloseHandle(handle);
-        res.map_err(|e| anyhow!("TerminateProcess({pid}) failed: {e}"))?;
+        let _guard = OwnedHandle(handle);
+        TerminateProcess(handle, 1).map_err(|e| anyhow!("TerminateProcess({pid}) failed: {e}"))?;
         Ok(())
     }
     #[cfg(not(windows))]
@@ -515,7 +781,9 @@ pub fn icmp_ping_ms(ipv4_str: &str, timeout_ms: u32) -> Option<u32> {
         unsafe {
             let handle = IcmpCreateFile().ok()?;
             let send_data = b"obsidianrbx-ping";
-            let mut reply_buf = vec![0u8; std::mem::size_of::<ICMP_ECHO_REPLY>() + send_data.len() + 16];
+            // 8-byte aligned stack buffer matching ICMP_ECHO_REPLY alignment on x64
+            let mut reply_buf =
+                [0u64; (std::mem::size_of::<ICMP_ECHO_REPLY>() + 16 + 16 + 7) / 8];
             let count = IcmpSendEcho(
                 handle,
                 ip_u32,
@@ -523,12 +791,12 @@ pub fn icmp_ping_ms(ipv4_str: &str, timeout_ms: u32) -> Option<u32> {
                 send_data.len() as u16,
                 None,
                 reply_buf.as_mut_ptr() as *mut _,
-                reply_buf.len() as u32,
+                std::mem::size_of_val(&reply_buf) as u32,
                 timeout_ms,
             );
             let _ = IcmpCloseHandle(handle);
             if count > 0 {
-                let reply = &*(reply_buf.as_ptr() as *const ICMP_ECHO_REPLY);
+                let reply = std::ptr::read_unaligned(reply_buf.as_ptr() as *const ICMP_ECHO_REPLY);
                 if reply.Status == 0 {
                     return Some(reply.RoundTripTime);
                 }
@@ -539,184 +807,448 @@ pub fn icmp_ping_ms(ipv4_str: &str, timeout_ms: u32) -> Option<u32> {
 }
 
 #[cfg(windows)]
-fn find_process_ids_by_name(target_exe: &str) -> Vec<u32> {
+fn scan_roblox_pids_and_bootstrappers() -> (Vec<u32>, bool) {
+    const BOOTSTRAPPERS: &[&str] = &[
+        "Fishstrap.exe",
+        "Bloxstrap.exe",
+        "Voidstrap.exe",
+        "RobloxPlayerLauncher.exe",
+        "RobloxPlayerInstaller.exe",
+    ];
+
     let mut pids = Vec::new();
+    let mut bootstrapper_running = false;
+
     unsafe {
         let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
-            return pids;
+            return (pids, false);
         };
+        let _guard = OwnedHandle(snap);
         let mut entry = PROCESSENTRY32W {
             dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
             ..Default::default()
         };
         if Process32FirstW(snap, &mut entry).is_ok() {
             loop {
-                let end = entry
-                    .szExeFile
-                    .iter()
-                    .position(|&c| c == 0)
-                    .unwrap_or(entry.szExeFile.len());
-                let name = String::from_utf16_lossy(&entry.szExeFile[..end]);
-                if name.eq_ignore_ascii_case(target_exe) {
+                if utf16_eq_ignore_ascii_case(&entry.szExeFile, "RobloxPlayerBeta.exe") {
                     pids.push(entry.th32ProcessID);
+                } else if !bootstrapper_running
+                    && BOOTSTRAPPERS
+                        .iter()
+                        .any(|b| utf16_eq_ignore_ascii_case(&entry.szExeFile, b))
+                {
+                    bootstrapper_running = true;
                 }
                 if Process32NextW(snap, &mut entry).is_err() {
                     break;
                 }
             }
         }
-        let _ = CloseHandle(snap);
     }
-    pids
+    (pids, bootstrapper_running)
 }
 
 #[cfg(windows)]
-fn read_process_working_set_mb(pid: u32) -> u64 {
+struct InspectedProcess {
+    memory_mb: u64,
+    created_at: Option<SystemTime>,
+    tracker_id: Option<String>,
+    is_game_proc: bool,
+    is_helper_proc: bool,
+    command_line_present: bool,
+}
+
+#[cfg(windows)]
+fn filetime_to_u64(ft: FILETIME) -> u64 {
+    ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
+}
+
+#[cfg(windows)]
+fn filetime_u64_to_system_time(ft_100ns: u64) -> Option<SystemTime> {
+    // Windows FILETIME epoch is 1601-01-01; Unix epoch is 1970-01-01 (11,644,473,600s later).
+    const WINDOWS_TO_UNIX_EPOCH_100NS: u64 = 116_444_736_000_000_000;
+    let unix_100ns = ft_100ns.checked_sub(WINDOWS_TO_UNIX_EPOCH_100NS)?;
+    let secs = unix_100ns / 10_000_000;
+    let nanos = ((unix_100ns % 10_000_000) * 100) as u32;
+    Some(UNIX_EPOCH + Duration::new(secs, nanos))
+}
+
+#[cfg(windows)]
+fn read_process_creation_time(pid: u32) -> Option<SystemTime> {
     unsafe {
-        let Ok(handle) = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid) else {
-            return 0;
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let _guard = OwnedHandle(handle);
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user).ok()?;
+        filetime_u64_to_system_time(filetime_to_u64(creation))
+    }
+}
+
+/// Inspect a Roblox process using ONE single `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` handle:
+/// - `GetProcessTimes` (creation timestamp for PID-reuse immunity & launch correlation)
+/// - `GetProcessMemoryInfo` (working set MB)
+/// - `NtQueryInformationProcess(ProcessCommandLineInformation)` (cached per `(pid, creation_ft)`,
+///   requiring zero `PROCESS_VM_READ` and zero `ReadProcessMemory` into Hyperion-protected memory).
+#[cfg(windows)]
+fn inspect_roblox_process(pid: u32) -> InspectedProcess {
+    let mut out = InspectedProcess {
+        memory_mb: 0,
+        created_at: None,
+        tracker_id: None,
+        is_game_proc: false,
+        is_helper_proc: false,
+        command_line_present: false,
+    };
+
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return out;
         };
+        let _guard = OwnedHandle(handle);
+
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        let creation_ft = if GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user)
+            .is_ok()
+        {
+            let ft = filetime_to_u64(creation);
+            out.created_at = filetime_u64_to_system_time(ft);
+            ft
+        } else {
+            0
+        };
+
         let mut pmc = PROCESS_MEMORY_COUNTERS::default();
-        let mb = if GetProcessMemoryInfo(
+        if GetProcessMemoryInfo(
             handle,
             &mut pmc,
             std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
         )
         .is_ok()
         {
-            (pmc.WorkingSetSize as u64) / (1024 * 1024)
-        } else {
-            0
-        };
-        let _ = CloseHandle(handle);
-        mb
+            out.memory_mb = (pmc.WorkingSetSize as u64) / (1024 * 1024);
+        }
+
+        // Fast path: reuse cached parsed command-line metadata when (pid, creation_ft) matches.
+        if creation_ft != 0 {
+            if let Ok(cache) = proc_cmd_cache().lock() {
+                if let Some(cached) = cache.get(&pid) {
+                    if cached.creation_ft == creation_ft && cached.command_line_present {
+                        out.tracker_id = cached.tracker_id.clone();
+                        out.is_game_proc = cached.is_game_proc;
+                        out.is_helper_proc = cached.is_helper_proc;
+                        out.command_line_present = true;
+                        return out;
+                    }
+                }
+            }
+        }
+
+        if let Some(cmd) = read_process_command_line_limited(handle) {
+            out.command_line_present = true;
+            out.is_helper_proc = is_roblox_helper_command_line(&cmd);
+            out.is_game_proc = is_roblox_game_command_line(&cmd);
+            out.tracker_id = extract_browser_tracker_id(&cmd);
+
+            if creation_ft != 0 {
+                if let Ok(mut cache) = proc_cmd_cache().lock() {
+                    cache.insert(
+                        pid,
+                        CachedProcCmd {
+                            creation_ft,
+                            tracker_id: out.tracker_id.clone(),
+                            is_game_proc: out.is_game_proc,
+                            is_helper_proc: out.is_helper_proc,
+                            command_line_present: true,
+                        },
+                    );
+                }
+            }
+        }
     }
+
+    out
 }
 
+/// Query a process's command line via kernel `NtQueryInformationProcess(ProcessCommandLineInformation)`.
+/// Works with `PROCESS_QUERY_LIMITED_INFORMATION` alone (no `PROCESS_VM_READ`, no `ReadProcessMemory`).
 #[cfg(windows)]
-fn read_process_command_line(pid: u32) -> Option<String> {
-    unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid).ok()?;
-        let mut pbi = PROCESS_BASIC_INFORMATION::default();
-        let mut ret_len = 0u32;
-        let status = NtQueryInformationProcess(
+unsafe fn read_process_command_line_limited(handle: HANDLE) -> Option<String> {
+    const INITIAL_CAP: usize = 4096;
+    const MAX_CAP: usize = 65_536;
+
+    // 8-byte aligned backing buffer (`Vec<u64>`) for `UNICODE_STRING` + UTF-16 payload.
+    let mut words = vec![0u64; INITIAL_CAP / 8];
+    let mut ret_len = 0u32;
+
+    let mut status = NtQueryInformationProcess(
+        handle,
+        ProcessCommandLineInformation,
+        words.as_mut_ptr() as *mut _,
+        (words.len() * 8) as u32,
+        &mut ret_len,
+    );
+
+    if status.is_err() && (ret_len as usize) > words.len() * 8 && (ret_len as usize) <= MAX_CAP {
+        let needed_words = ((ret_len as usize) + 7) / 8;
+        words.resize(needed_words, 0);
+        status = NtQueryInformationProcess(
             handle,
-            ProcessBasicInformation,
-            &mut pbi as *mut _ as *mut _,
-            std::mem::size_of::<PROCESS_BASIC_INFORMATION>() as u32,
+            ProcessCommandLineInformation,
+            words.as_mut_ptr() as *mut _,
+            (words.len() * 8) as u32,
             &mut ret_len,
         );
-        if status.is_err() || pbi.PebBaseAddress.is_null() {
-            let _ = CloseHandle(handle);
-            return None;
-        }
-
-        let mut peb = PEB::default();
-        if ReadProcessMemory(
-            handle,
-            pbi.PebBaseAddress as *const _,
-            &mut peb as *mut _ as *mut _,
-            std::mem::size_of::<PEB>(),
-            None,
-        )
-        .is_err()
-            || peb.ProcessParameters.is_null()
-        {
-            let _ = CloseHandle(handle);
-            return None;
-        }
-
-        let mut params = RTL_USER_PROCESS_PARAMETERS::default();
-        if ReadProcessMemory(
-            handle,
-            peb.ProcessParameters as *const _,
-            &mut params as *mut _ as *mut _,
-            std::mem::size_of::<RTL_USER_PROCESS_PARAMETERS>(),
-            None,
-        )
-        .is_err()
-        {
-            let _ = CloseHandle(handle);
-            return None;
-        }
-
-        let byte_len = params.CommandLine.Length as usize;
-        if byte_len == 0 || byte_len > 32_768 || params.CommandLine.Buffer == PWSTR::null() {
-            let _ = CloseHandle(handle);
-            return None;
-        }
-
-        let mut wide = vec![0u16; byte_len / 2];
-        let ok = ReadProcessMemory(
-            handle,
-            params.CommandLine.Buffer.0 as *const _,
-            wide.as_mut_ptr() as *mut _,
-            byte_len,
-            None,
-        )
-        .is_ok();
-        let _ = CloseHandle(handle);
-
-        if ok {
-            Some(String::from_utf16_lossy(&wide))
-        } else {
-            None
-        }
     }
+
+    if status.is_err() {
+        return None;
+    }
+
+    let buf_start = words.as_ptr() as usize;
+    let buf_end = buf_start + words.len() * 8;
+    let us = &*(words.as_ptr() as *const UNICODE_STRING);
+    let byte_len = us.Length as usize;
+    if byte_len == 0 || us.Buffer.is_null() {
+        return None;
+    }
+
+    let str_start = us.Buffer.0 as usize;
+    let str_end = str_start.checked_add(byte_len)?;
+    if str_start < buf_start || str_end > buf_end {
+        return None;
+    }
+
+    let wide = std::slice::from_raw_parts(us.Buffer.0, byte_len / 2);
+    Some(String::from_utf16_lossy(wide))
 }
 
 #[cfg(windows)]
-fn collect_visible_windows_by_pid() -> HashMap<u32, (HWND, String, WindowGeometry)> {
-    let mut map: HashMap<u32, (HWND, String, WindowGeometry)> = HashMap::new();
+struct WindowEntry {
+    hwnd: HWND,
+    title: String,
+    rect: WindowGeometry,
+    area: i64,
+}
+
+#[cfg(windows)]
+struct EnumWindowsCtx<'a> {
+    target_pids: &'a [u32],
+    results: HashMap<u32, WindowEntry>,
+}
+
+/// Enumerate visible (including minimized!) main windows ONLY for the requested `target_pids`,
+/// skipping all unrelated desktop windows before calling `GetWindowRect` or `GetWindowTextW`.
+#[cfg(windows)]
+fn collect_windows_for_pids(target_pids: &[u32]) -> HashMap<u32, WindowEntry> {
+    let mut ctx = EnumWindowsCtx {
+        target_pids,
+        results: HashMap::with_capacity(target_pids.len()),
+    };
 
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut EnumWindowsCtx<'_>);
+
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 || !ctx.target_pids.contains(&pid) {
+            return BOOL(1);
+        }
+
         if !IsWindowVisible(hwnd).as_bool() {
             return BOOL(1);
         }
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == 0 {
-            return BOOL(1);
-        }
-        let mut rect = RECT::default();
-        if GetWindowRect(hwnd, &mut rect).is_err() {
-            return BOOL(1);
-        }
-        let w = rect.right - rect.left;
-        let h = rect.bottom - rect.top;
-        if w < 100 || h < 80 {
-            return BOOL(1);
-        }
 
-        let title_len = GetWindowTextLengthW(hwnd);
-        let title = if title_len > 0 && title_len < 512 {
-            let mut buf = vec![0u16; (title_len + 1) as usize];
-            let copied = GetWindowTextW(hwnd, &mut buf);
-            String::from_utf16_lossy(&buf[..copied as usize])
+        let is_minimized = IsIconic(hwnd).as_bool();
+        let geom = if is_minimized {
+            // Minimized windows report (-32000, -32000, 160x28) via GetWindowRect;
+            // query their restored bounds via GetWindowPlacement so they stay tracked!
+            let mut wp = WINDOWPLACEMENT {
+                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            if GetWindowPlacement(hwnd, &mut wp).is_ok() {
+                let r = wp.rcNormalPosition;
+                let w = (r.right - r.left).max(0);
+                let h = (r.bottom - r.top).max(0);
+                if w < 100 || h < 80 {
+                    return BOOL(1);
+                }
+                WindowGeometry {
+                    x: r.left,
+                    y: r.top,
+                    width: w,
+                    height: h,
+                }
+            } else {
+                WindowGeometry {
+                    x: 0,
+                    y: 0,
+                    width: 800,
+                    height: 600,
+                }
+            }
+        } else {
+            let mut rect = RECT::default();
+            if GetWindowRect(hwnd, &mut rect).is_err() {
+                return BOOL(1);
+            }
+            let w = rect.right - rect.left;
+            let h = rect.bottom - rect.top;
+            if w < 100 || h < 80 {
+                return BOOL(1);
+            }
+            WindowGeometry {
+                x: rect.left,
+                y: rect.top,
+                width: w,
+                height: h,
+            }
+        };
+
+        let mut title_buf = [0u16; 256];
+        let copied = GetWindowTextW(hwnd, &mut title_buf);
+        let title = if copied > 0 {
+            String::from_utf16_lossy(&title_buf[..copied as usize])
         } else {
             String::new()
         };
 
-        let map = &mut *(lparam.0 as *mut HashMap<u32, (HWND, String, WindowGeometry)>);
-        let geom = WindowGeometry {
-            x: rect.left,
-            y: rect.top,
-            width: w,
-            height: h,
-        };
-        // Prefer larger main window per PID
-        let replace = map
+        let area = (geom.width as i64) * (geom.height as i64);
+        let replace = ctx
+            .results
             .get(&pid)
-            .map(|(_, _, old)| (w * h) > (old.width * old.height))
+            .map(|old| area > old.area)
             .unwrap_or(true);
         if replace {
-            map.insert(pid, (hwnd, title, geom));
+            ctx.results.insert(
+                pid,
+                WindowEntry {
+                    hwnd,
+                    title,
+                    rect: geom,
+                    area,
+                },
+            );
         }
         BOOL(1)
     }
 
     unsafe {
-        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut map as *mut _ as isize));
+        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut _ as isize));
     }
-    map
+    ctx.results
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_tracker_id_from_all_launch_formats() {
+        // Classic / Bloxstrap / Fishstrap CLI `-b` flag
+        assert_eq!(
+            extract_browser_tracker_id(
+                r#""C:\Roblox\RobloxPlayerBeta.exe" --app -t ticket123 -j https://assetgame.roblox.com/... -b 152341891234 --rloc=en_us"#
+            ).as_deref(),
+            Some("152341891234")
+        );
+        assert_eq!(
+            extract_browser_tracker_id(r#"RobloxPlayerBeta.exe -b="998877665544""#).as_deref(),
+            Some("998877665544")
+        );
+        assert_eq!(
+            extract_browser_tracker_id(r#"RobloxPlayerBeta.exe --browserTrackerId 112233445566"#)
+                .as_deref(),
+            Some("112233445566")
+        );
+        // Modern direct `roblox-player:` protocol URI
+        assert_eq!(
+            extract_browser_tracker_id(
+                "RobloxPlayerBeta.exe roblox-player:1+launchmode:play+gameinfo:ABC+launchtime:1700000000+placelauncherurl:https%3A%2F%2Fassetgame.roblox.com%2Fgame%2FPlaceLauncher.ashx%3Frequest%3DRequestFollowUser%26userId%3D999+browsertrackerid:145678234567+robloxLocale:en_us"
+            ).as_deref(),
+            Some("145678234567")
+        );
+        // Encoded inside placelauncherurl when standalone browsertrackerid is absent
+        assert_eq!(
+            extract_browser_tracker_id(
+                "RobloxPlayerBeta.exe -j https%3A%2F%2Fassetgame.roblox.com%2Fgame%2FPlaceLauncher.ashx%3Frequest%3DRequestGame%26browserTrackerId%3D166554433221%26placeId%3D12345"
+            ).as_deref(),
+            Some("166554433221")
+        );
+        // Double URL-encoded inside placelauncherurl
+        assert_eq!(
+            extract_browser_tracker_id(
+                "RobloxPlayerBeta.exe -j https%253A%252F%252Fassetgame.roblox.com%252FPlaceLauncher.ashx%253FbrowserTrackerId%253D177889900112"
+            ).as_deref(),
+            Some("177889900112")
+        );
+        // Must not falsely match unrelated `-b` substring inside paths/flags
+        assert_eq!(
+            extract_browser_tracker_id(r#""C:\foo-b 12345\RobloxPlayerBeta.exe" --no-b 99999"#),
+            None
+        );
+    }
+
+    #[test]
+    fn preexisting_pid_filter_excludes_old_and_keeps_just_launched_pids() {
+        let now = SystemTime::now();
+        let cutoff = now - Duration::from_secs(3);
+
+        // Exercises the real zero-allocation Toolhelp32 + GetProcessTimes snapshot path cleanly.
+        let live = current_preexisting_roblox_pids(cutoff);
+        assert!(!live.contains(&0));
+
+        // Pure cutoff logic: PID created 30s ago IS pre-existing; PID created 1s ago (just
+        // spawned by ShellExecuteW before register_launch ran) MUST NOT be blacklisted!
+        let filtered = filter_preexisting_pids(
+            vec![
+                (1001, Some(now - Duration::from_secs(30))),
+                (1002, Some(now - Duration::from_secs(1))),
+                (1003, Some(now + Duration::from_secs(1))),
+                (1004, None),
+            ],
+            cutoff,
+        );
+        assert!(filtered.contains(&1001));
+        assert!(!filtered.contains(&1002));
+        assert!(!filtered.contains(&1003));
+        assert!(!filtered.contains(&1004));
+    }
+
+    #[test]
+    fn distinguishes_game_vs_helper_command_lines() {
+        assert!(is_roblox_game_command_line(
+            "RobloxPlayerBeta.exe roblox-player:1+launchmode:play+browsertrackerid:123456789012"
+        ));
+        assert!(is_roblox_game_command_line(
+            "RobloxPlayerBeta.exe --play -t tick -j url -b 123456789012"
+        ));
+        assert!(is_roblox_game_command_line(
+            "RobloxPlayerBeta.exe --app"
+        ));
+        assert!(!is_roblox_game_command_line(
+            "RobloxCrashHandler.exe --crashCounter Win-ROBLOXPlayer-Crash"
+        ));
+        assert!(!is_roblox_game_command_line(
+            "RobloxPlayerBeta.exe --crashpad --no-rate-limit"
+        ));
+    }
+
+    #[test]
+    fn utf16_case_insensitive_match_handles_nul_and_case() {
+        let mut buf = [0u16; 32];
+        for (i, u) in "robloxplayerbeta.EXE".encode_utf16().enumerate() {
+            buf[i] = u;
+        }
+        assert!(utf16_eq_ignore_ascii_case(&buf, "RobloxPlayerBeta.exe"));
+        assert!(!utf16_eq_ignore_ascii_case(&buf, "RobloxPlayerBeta.ex"));
+        assert!(!utf16_eq_ignore_ascii_case(&buf, "RobloxPlayerBeta.exe2"));
+        assert!(!utf16_eq_ignore_ascii_case(&buf, "RobloxCrashHandler.exe"));
+    }
 }

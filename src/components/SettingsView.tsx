@@ -139,7 +139,7 @@ export const SettingsView: React.FC<Props> = ({
               type="checkbox"
               checked={draft.multiRoblox}
               onChange={(e) => setDraft({ ...draft, multiRoblox: e.target.checked })}
-              className="mt-0.5 accent-violet-500"
+              className="mt-0.5 accent-checkbox"
             />
             <div>
               <div className="text-xs font-semibold text-white">Enable Multi-Instance Roblox</div>
@@ -157,7 +157,7 @@ export const SettingsView: React.FC<Props> = ({
               type="checkbox"
               checked={draft.cookieLock773}
               onChange={(e) => setDraft({ ...draft, cookieLock773: e.target.checked })}
-              className="mt-0.5 accent-violet-500"
+              className="mt-0.5 accent-checkbox"
             />
             <div>
               <div className="text-xs font-semibold text-white">Error 773 Cookie File Lock</div>
@@ -175,7 +175,7 @@ export const SettingsView: React.FC<Props> = ({
               type="checkbox"
               checked={draft.autoCloseLastProcess}
               onChange={(e) => setDraft({ ...draft, autoCloseLastProcess: e.target.checked })}
-              className="mt-0.5 accent-violet-500"
+              className="mt-0.5 accent-checkbox"
             />
             <div>
               <div className="text-xs font-semibold text-white">Auto-Close Previous Client</div>
@@ -192,7 +192,7 @@ export const SettingsView: React.FC<Props> = ({
               onChange={(e) =>
                 setDraft({ ...draft, rememberWindowPositions: e.target.checked })
               }
-              className="mt-0.5 accent-violet-500"
+              className="mt-0.5 accent-checkbox"
             />
             <div>
               <div className="text-xs font-semibold text-white">Restore Saved Window Positions</div>
@@ -259,7 +259,7 @@ export const SettingsView: React.FC<Props> = ({
                 type="checkbox"
                 checked={draft.minimizeToTray}
                 onChange={(e) => setDraft({ ...draft, minimizeToTray: e.target.checked })}
-                className="mt-0.5 accent-violet-500"
+                className="mt-0.5 accent-checkbox"
               />
               <div>
                 <div className="text-xs font-semibold text-white">Minimize to System Tray on Close</div>
@@ -276,7 +276,7 @@ export const SettingsView: React.FC<Props> = ({
                 onChange={(e) =>
                   setDraft({ ...draft, enableGlobalTileHotkey: e.target.checked })
                 }
-                className="mt-0.5 accent-violet-500"
+                className="mt-0.5 accent-checkbox"
               />
               <div>
                 <div className="text-xs font-semibold text-white">Global Auto-Tile Hotkey</div>
@@ -307,7 +307,7 @@ export const SettingsView: React.FC<Props> = ({
                   onClick={() => setDraft({ ...draft, tileHotkey: preset })}
                   className={`rounded-lg px-2.5 py-2 text-[11px] font-mono border transition disabled:opacity-40 ${
                     draft.tileHotkey === preset
-                      ? "bg-violet-500/20 border-violet-400/45 text-violet-200"
+                      ? "accent-badge"
                       : "bg-white/[0.03] border-white/[0.08] text-zinc-400 hover:text-zinc-200"
                   }`}
                 >
@@ -356,7 +356,7 @@ export const SettingsView: React.FC<Props> = ({
                     watchdog: { ...draft.watchdog, relaunchOnCrash: e.target.checked },
                   })
                 }
-                className="mt-0.5 accent-violet-500"
+                className="mt-0.5 accent-checkbox"
               />
               <div>
                 <div className="text-xs font-semibold text-white">Relaunch on Process Crash</div>
@@ -376,7 +376,7 @@ export const SettingsView: React.FC<Props> = ({
                     watchdog: { ...draft.watchdog, relaunchOnDisconnect: e.target.checked },
                   })
                 }
-                className="mt-0.5 accent-violet-500"
+                className="mt-0.5 accent-checkbox"
               />
               <div>
                 <div className="text-xs font-semibold text-white">Relaunch on Kick / Error 277 / 279</div>
@@ -396,7 +396,7 @@ export const SettingsView: React.FC<Props> = ({
                     watchdog: { ...draft.watchdog, relaunchOnHomeApp: e.target.checked },
                   })
                 }
-                className="mt-0.5 accent-violet-500"
+                className="mt-0.5 accent-checkbox"
               />
               <div>
                 <div className="text-xs font-semibold text-white">Relaunch on Home App Fallback</div>
@@ -477,7 +477,7 @@ export const SettingsView: React.FC<Props> = ({
         {/* Studio Theme & Audio Feedback */}
         <div className="pt-3 border-t border-white/[0.06] space-y-3">
           <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-zinc-500">
-            <Palette className="w-3.5 h-3.5 text-violet-400" />
+            <Palette className="w-3.5 h-3.5 text-accent" />
             Studio Appearance & Audio Cues
           </div>
 
@@ -494,7 +494,7 @@ export const SettingsView: React.FC<Props> = ({
                   }}
                   className={`p-3.5 rounded-xl border text-left transition space-y-2 ${
                     active
-                      ? "bg-white/[0.08] border-white/35 shadow-lg"
+                      ? "bg-accent-soft border-accent ring-accent"
                       : "bg-white/[0.02] border-white/[0.07] hover:border-white/20"
                   }`}
                 >
@@ -525,7 +525,7 @@ export const SettingsView: React.FC<Props> = ({
                 onChange={(e) =>
                   setDraft({ ...draft, enableSoundEffects: e.target.checked })
                 }
-                className="mt-0.5 accent-violet-500"
+                className="mt-0.5 accent-checkbox"
               />
               <div>
                 <div className="text-xs font-semibold text-white">Native Audio Notification Chimes</div>
@@ -570,7 +570,7 @@ export const SettingsView: React.FC<Props> = ({
       <div className="glass-panel rounded-2xl p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
-            <Shield className="w-4 h-4 text-violet-300" />
+            <Shield className="w-4 h-4 text-accent" />
             <div>
               <div className="text-sm font-semibold text-white">Vault Encryption Mode</div>
               <div className="text-xs text-zinc-400 font-mono truncate max-w-xl">
@@ -590,11 +590,11 @@ export const SettingsView: React.FC<Props> = ({
             onClick={() => setNewMode("dpapi")}
             className={`p-3.5 rounded-xl border text-left flex items-center gap-3 ${
               newMode === "dpapi"
-                ? "bg-violet-500/15 border-violet-400/50"
+                ? "bg-accent-soft border-accent ring-accent"
                 : "bg-white/[0.02] border-white/[0.07]"
             }`}
           >
-            <Fingerprint className="w-5 h-5 text-violet-300 shrink-0" />
+            <Fingerprint className="w-5 h-5 text-accent shrink-0" />
             <div>
               <div className="text-xs font-semibold text-white">Windows CurrentUser DPAPI</div>
               <div className="text-[11px] text-zinc-400">Auto-unlocks for your Windows user</div>
@@ -606,11 +606,11 @@ export const SettingsView: React.FC<Props> = ({
             onClick={() => setNewMode("password")}
             className={`p-3.5 rounded-xl border text-left flex items-center gap-3 ${
               newMode === "password"
-                ? "bg-violet-500/15 border-violet-400/50"
+                ? "bg-accent-soft border-accent ring-accent"
                 : "bg-white/[0.02] border-white/[0.07]"
             }`}
           >
-            <KeyRound className="w-5 h-5 text-indigo-300 shrink-0" />
+            <KeyRound className="w-5 h-5 text-accent shrink-0" />
             <div>
               <div className="text-xs font-semibold text-white">Master Password (Argon2id)</div>
               <div className="text-[11px] text-zinc-400">Requires password on launch</div>
@@ -642,7 +642,7 @@ export const SettingsView: React.FC<Props> = ({
             onClick={onOpenRamImporter}
             className="btn-secondary rounded-xl px-4 py-2 text-xs font-medium flex items-center gap-1.5"
           >
-            <Download className="w-3.5 h-3.5 text-violet-300" />
+            <Download className="w-3.5 h-3.5 text-accent" />
             Import Legacy RAM AccountData.json
           </button>
         </div>
@@ -659,11 +659,11 @@ export const SettingsView: React.FC<Props> = ({
               </div>
               <div className="text-xs text-zinc-400">
                 Locked to official GitHub Releases:{" "}
-                <code className="text-violet-300">pietossing2006-art/ObsidianRBX-Multi-Instance</code>
+                <code className="text-accent">pietossing2006-art/ObsidianRBX-Multi-Instance</code>
               </div>
             </div>
           </div>
-          <span className="text-xs px-2.5 py-1 rounded-full bg-violet-500/15 text-violet-200 border border-violet-400/25 font-mono">
+          <span className="text-xs px-2.5 py-1 rounded-full accent-badge font-mono">
             Current: v{lastUpdateCheck?.currentVersion ?? appVersion}
           </span>
         </div>
@@ -691,7 +691,7 @@ export const SettingsView: React.FC<Props> = ({
           <div
             className={`rounded-xl px-3.5 py-2.5 text-xs border flex items-center justify-between gap-3 ${
               lastUpdateCheck.updateAvailable
-                ? "bg-violet-500/12 border-violet-400/30 text-violet-100"
+                ? "bg-accent-soft border-accent text-white"
                 : "bg-white/[0.025] border-white/[0.06] text-zinc-300"
             }`}
           >

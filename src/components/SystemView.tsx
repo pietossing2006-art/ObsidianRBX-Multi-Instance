@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Cpu,
   HardDrive,
@@ -36,7 +36,7 @@ const FOLDERS = [
   { id: "diagnostics", label: "diagnostics\\" },
 ];
 
-export const SystemView: React.FC<Props> = ({
+export const SystemView: React.FC<Props> = React.memo(({
   telemetry,
   onRefreshTelemetry,
   onToast,
@@ -98,10 +98,13 @@ export const SystemView: React.FC<Props> = ({
     }
   };
 
-  const totalGb = telemetry ? (telemetry.systemRamTotalMb / 1024).toFixed(1) : "—";
-  const usedGb = telemetry
-    ? ((telemetry.systemRamTotalMb - telemetry.systemRamAvailMb) / 1024).toFixed(1)
-    : "—";
+  const { totalGb, usedGb } = useMemo(() => {
+    if (!telemetry) return { totalGb: "—", usedGb: "—" };
+    return {
+      totalGb: (telemetry.systemRamTotalMb / 1024).toFixed(1),
+      usedGb: ((telemetry.systemRamTotalMb - telemetry.systemRamAvailMb) / 1024).toFixed(1),
+    };
+  }, [telemetry]);
 
   return (
     <div className="space-y-6">
@@ -118,9 +121,11 @@ export const SystemView: React.FC<Props> = ({
         <div className="flex items-center gap-2.5">
           <button
             onClick={async () => {
-              await onRefreshTelemetry();
-              await loadLog(activeLog);
-              await runIntegrityScan();
+              await Promise.all([
+                onRefreshTelemetry(),
+                loadLog(activeLog),
+                runIntegrityScan(),
+              ]);
               onToast("info", "System Diagnostics Refreshed");
             }}
             disabled={busy}
@@ -181,7 +186,7 @@ export const SystemView: React.FC<Props> = ({
           </div>
           <div className="w-full h-1.5 rounded-full bg-white/10 mt-2 overflow-hidden">
             <div
-              className="h-full bg-gradient-to-r from-sky-400 to-violet-500 transition-all"
+              className="h-full bg-accent-gradient transition-all"
               style={{ width: `${telemetry?.systemRamUsedPct ?? 0}%` }}
             />
           </div>
@@ -190,7 +195,7 @@ export const SystemView: React.FC<Props> = ({
         <div className="glass-card rounded-2xl p-4">
           <div className="flex items-center justify-between text-xs text-zinc-400">
             <span>Installation Footprint</span>
-            <HardDrive className="w-4 h-4 text-violet-400" />
+            <HardDrive className="w-4 h-4 text-accent" />
           </div>
           <div className="mt-2.5 flex items-baseline gap-2">
             <span className="text-lg font-semibold text-white font-mono">
@@ -327,7 +332,7 @@ export const SystemView: React.FC<Props> = ({
                   onClick={() => setActiveLog(tab)}
                   className={`px-2.5 py-1 rounded-lg text-[11px] font-mono border transition ${
                     activeLog === tab
-                      ? "bg-white/10 text-white border-white/25"
+                      ? "accent-tab-active"
                       : "bg-white/[0.02] text-zinc-400 border-white/[0.07] hover:text-zinc-200"
                   }`}
                 >
@@ -360,4 +365,4 @@ export const SystemView: React.FC<Props> = ({
       </div>
     </div>
   );
-};
+});

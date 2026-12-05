@@ -43,6 +43,7 @@ pub fn apply_fast_flags(settings: &AppSettings, account: Option<&Account>) -> Re
         bail!("Roblox Player installation directory (`version-*`) not found");
     };
 
+    let existing_raw = fs::read_to_string(&settings_file).ok();
     let custom_trimmed = settings.custom_fast_flags.trim();
     let mut merged: Map<String, Value> = if !custom_trimmed.is_empty() && custom_trimmed != "{}" {
         let parsed: Value = serde_json::from_str(custom_trimmed)
@@ -51,10 +52,9 @@ pub fn apply_fast_flags(settings: &AppSettings, account: Option<&Account>) -> Re
             .as_object()
             .cloned()
             .ok_or_else(|| anyhow!("Custom FastFlags root must be a JSON object (`{{ ... }}`)"))?
-    } else if settings_file.exists() {
-        fs::read_to_string(&settings_file)
+    } else if let Some(ref raw) = existing_raw {
+        serde_json::from_str::<Value>(raw)
             .ok()
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
             .and_then(|v| v.as_object().cloned())
             .unwrap_or_default()
     } else {
@@ -73,11 +73,17 @@ pub fn apply_fast_flags(settings: &AppSettings, account: Option<&Account>) -> Re
         );
     }
 
-    if let Some(parent) = settings_file.parent() {
-        fs::create_dir_all(parent).context("Failed to create ClientSettings directory")?;
+    let formatted = serde_json::to_string_pretty(&Value::Object(merged))?;
+    if existing_raw.as_deref() == Some(formatted.as_str()) {
+        return Ok(formatted);
     }
 
-    let formatted = serde_json::to_string_pretty(&Value::Object(merged))?;
+    if let Some(parent) = settings_file.parent() {
+        if !parent.exists() {
+            fs::create_dir_all(parent).context("Failed to create ClientSettings directory")?;
+        }
+    }
+
     fs::write(&settings_file, &formatted).context("Failed to write ClientAppSettings.json")?;
     Ok(formatted)
 }

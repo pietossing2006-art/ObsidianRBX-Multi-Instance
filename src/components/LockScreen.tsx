@@ -54,17 +54,23 @@ export const LockScreen: React.FC<Props> = ({ status, onInit, onUnlock }) => {
   };
 
   return (
-    <div className="min-h-screen w-full flex items-center justify-center p-6 relative overflow-hidden">
-      {/* Ambient Obsidian Glow Orbs */}
-      <div className="pointer-events-none absolute -top-40 left-1/2 -translate-x-1/2 w-[620px] h-[340px] rounded-full bg-violet-600/20 blur-[120px]" />
-      <div className="pointer-events-none absolute -bottom-32 right-10 w-[420px] h-[280px] rounded-full bg-indigo-500/12 blur-[110px]" />
+    <div className="min-h-full w-full flex items-center justify-center p-6 relative overflow-hidden">
+      {/* Ambient Obsidian Glow Orbs (theme-driven) */}
+      <div
+        className="pointer-events-none absolute -top-40 left-1/2 -translate-x-1/2 w-[620px] h-[340px] rounded-full blur-[120px]"
+        style={{ backgroundColor: "var(--accent-glow)" }}
+      />
+      <div
+        className="pointer-events-none absolute -bottom-32 right-10 w-[420px] h-[280px] rounded-full blur-[110px]"
+        style={{ backgroundColor: "var(--accent-glow-secondary)" }}
+      />
 
       <div className="glass-panel rounded-3xl w-full max-w-md p-8 relative z-10">
         <div className="flex flex-col items-center text-center mb-7">
-          <div className="w-16 h-16 rounded-2xl bg-gradient-to-br from-violet-500/20 via-indigo-500/15 to-sky-500/15 border border-violet-400/30 flex items-center justify-center shadow-lg shadow-violet-950/60 mb-4">
+          <div className="w-16 h-16 rounded-2xl bg-accent-soft border border-accent ring-accent flex items-center justify-center mb-4">
             <VaultCrystalSvg className="w-10 h-10" />
           </div>
-          <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-violet-500/12 border border-violet-400/20 text-[11px] font-medium text-violet-300 mb-2">
+          <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full accent-badge text-[11px] font-medium mb-2">
             <ObsidianLogoSvg className="w-3.5 h-3.5" />
             OBSIDIANRBX VAULT
           </div>
@@ -86,12 +92,12 @@ export const LockScreen: React.FC<Props> = ({ status, onInit, onUnlock }) => {
                 onClick={() => setSelectedMode("dpapi")}
                 className={`text-left p-4 rounded-2xl border transition-all ${
                   selectedMode === "dpapi"
-                    ? "bg-violet-500/14 border-violet-400/60 shadow-lg shadow-violet-950/40"
+                    ? "bg-accent-soft border-accent ring-accent"
                     : "bg-white/[0.02] border-white/8 hover:border-white/15"
                 }`}
               >
                 <div className="flex items-start gap-3">
-                  <div className="p-2 rounded-xl bg-violet-500/15 text-violet-300">
+                  <div className="p-2 rounded-xl bg-accent-soft text-accent">
                     <Fingerprint className="w-5 h-5" />
                   </div>
                   <div className="flex-1">
@@ -116,12 +122,12 @@ export const LockScreen: React.FC<Props> = ({ status, onInit, onUnlock }) => {
                 onClick={() => setSelectedMode("password")}
                 className={`text-left p-4 rounded-2xl border transition-all ${
                   selectedMode === "password"
-                    ? "bg-violet-500/14 border-violet-400/60 shadow-lg shadow-violet-950/40"
+                    ? "bg-accent-soft border-accent ring-accent"
                     : "bg-white/[0.02] border-white/8 hover:border-white/15"
                 }`}
               >
                 <div className="flex items-start gap-3">
-                  <div className="p-2 rounded-xl bg-indigo-500/15 text-indigo-300">
+                  <div className="p-2 rounded-xl bg-accent-soft text-accent">
                     <KeyRound className="w-5 h-5" />
                   </div>
                   <div className="flex-1">
@@ -129,7 +135,7 @@ export const LockScreen: React.FC<Props> = ({ status, onInit, onUnlock }) => {
                       <span className="font-medium text-sm text-white">
                         Master Password (Argon2id + XChaCha20)
                       </span>
-                      <span className="text-[10px] px-1.5 py-0.5 rounded-md bg-violet-500/15 text-violet-300 border border-violet-400/20">
+                      <span className="text-[10px] px-1.5 py-0.5 rounded-md accent-badge">
                         Max Security
                       </span>
                     </div>
@@ -203,7 +209,7 @@ export const LockScreen: React.FC<Props> = ({ status, onInit, onUnlock }) => {
               </div>
             ) : (
               <div className="p-3.5 rounded-xl bg-white/[0.03] border border-white/8 text-xs text-zinc-300 flex items-center gap-2.5">
-                <Fingerprint className="w-4 h-4 text-violet-300 shrink-0" />
+                <Fingerprint className="w-4 h-4 text-accent shrink-0" />
                 <span>Protected with Windows CurrentUser DPAPI</span>
               </div>
             )}

@@ -98,7 +98,7 @@ export const LocalApiView: React.FC<Props> = ({ onStatusChanged, onToast }) => {
       <div className="glass-panel rounded-2xl p-5 space-y-3.5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
-            <KeyRound className="w-4 h-4 text-violet-300" />
+            <KeyRound className="w-4 h-4 text-accent" />
             <div>
               <div className="text-sm font-semibold text-white">API Bearer Token</div>
               <div className="text-xs text-zinc-400">
@@ -113,15 +113,15 @@ export const LocalApiView: React.FC<Props> = ({ onStatusChanged, onToast }) => {
             disabled={busy}
             className="btn-secondary rounded-xl px-3.5 py-2 text-xs font-medium flex items-center gap-1.5"
           >
-            <RefreshCw className="w-3.5 h-3.5 text-violet-300" />
+            <RefreshCw className="w-3.5 h-3.5 text-accent" />
             {cfg.tokenPrefix ? "Rotate Token" : "Generate Token"}
           </button>
         </div>
 
         {freshToken && (
-          <div className="rounded-xl p-3.5 bg-violet-500/12 border border-violet-400/30 flex items-center justify-between gap-3">
+          <div className="rounded-xl p-3.5 bg-accent-soft border border-accent flex items-center justify-between gap-3">
             <div className="min-w-0">
-              <div className="text-[11px] font-medium text-violet-200">
+              <div className="text-[11px] font-medium text-accent">
                 One-time Bearer Token (save this now):
               </div>
               <div className="font-mono text-xs text-white truncate mt-0.5">{freshToken}</div>
@@ -148,7 +148,7 @@ export const LocalApiView: React.FC<Props> = ({ onStatusChanged, onToast }) => {
               type="checkbox"
               checked={cfg.enabled}
               onChange={(e) => setCfg({ ...cfg, enabled: e.target.checked })}
-              className="w-4 h-4 accent-violet-500"
+              className="w-4 h-4 accent-checkbox"
             />
             <div>
               <div className="text-xs font-semibold text-white">Enable Localhost REST API</div>
@@ -178,7 +178,7 @@ export const LocalApiView: React.FC<Props> = ({ onStatusChanged, onToast }) => {
               type="checkbox"
               checked={cfg.allowGetAccounts}
               onChange={(e) => setCfg({ ...cfg, allowGetAccounts: e.target.checked })}
-              className="mt-0.5 accent-violet-500"
+              className="mt-0.5 accent-checkbox"
             />
             <div>
               <div className="text-xs font-medium text-white flex items-center gap-1.5">
@@ -194,7 +194,7 @@ export const LocalApiView: React.FC<Props> = ({ onStatusChanged, onToast }) => {
               type="checkbox"
               checked={cfg.allowLaunchAccount}
               onChange={(e) => setCfg({ ...cfg, allowLaunchAccount: e.target.checked })}
-              className="mt-0.5 accent-violet-500"
+              className="mt-0.5 accent-checkbox"
             />
             <div>
               <div className="text-xs font-medium text-white flex items-center gap-1.5">
@@ -210,7 +210,7 @@ export const LocalApiView: React.FC<Props> = ({ onStatusChanged, onToast }) => {
               type="checkbox"
               checked={cfg.allowAccountEditing}
               onChange={(e) => setCfg({ ...cfg, allowAccountEditing: e.target.checked })}
-              className="mt-0.5 accent-violet-500"
+              className="mt-0.5 accent-checkbox"
             />
             <div>
               <div className="text-xs font-medium text-white">Allow Metadata Editing</div>

@@ -157,10 +157,10 @@ export const FastFlagsView: React.FC<Props> = ({ onToast }) => {
           >
             <div className="flex items-center justify-between">
               <span className="text-xs font-semibold text-white flex items-center gap-1.5">
-                <Sparkles className="w-3.5 h-3.5 text-violet-300" />
+                <Sparkles className="w-3.5 h-3.5 text-accent" />
                 {p.name}
               </span>
-              <span className="text-[11px] font-mono text-violet-300">{p.fps} FPS</span>
+              <span className="text-[11px] font-mono text-accent">{p.fps} FPS</span>
             </div>
             <p className="text-[11.5px] text-zinc-400 leading-relaxed">{p.desc}</p>
           </button>
@@ -175,7 +175,7 @@ export const FastFlagsView: React.FC<Props> = ({ onToast }) => {
               type="checkbox"
               checked={unlockFps}
               onChange={(e) => setUnlockFps(e.target.checked)}
-              className="w-4 h-4 accent-violet-500"
+              className="w-4 h-4 accent-checkbox"
             />
             <div>
               <div className="text-sm font-medium text-white">Enable Global FPS Cap Override</div>
@@ -186,7 +186,7 @@ export const FastFlagsView: React.FC<Props> = ({ onToast }) => {
           </label>
 
           <div className="flex items-center gap-3">
-            <Gauge className="w-4 h-4 text-violet-300" />
+            <Gauge className="w-4 h-4 text-accent" />
             <input
               type="range"
               min={15}
@@ -194,7 +194,7 @@ export const FastFlagsView: React.FC<Props> = ({ onToast }) => {
               step={5}
               value={Math.min(600, maxFps)}
               onChange={(e) => setMaxFps(Number(e.target.value))}
-              className="w-40 accent-violet-500"
+              className="w-40 accent-checkbox"
             />
             <input
               type="number"

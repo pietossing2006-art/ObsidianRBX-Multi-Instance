@@ -55,7 +55,7 @@ export const UpdateModal: React.FC<Props> = ({ update, onClose, onSkipVersion, o
       <div className="glass-panel rounded-3xl w-full max-w-lg p-6 space-y-5">
         <div className="flex items-start justify-between gap-3">
           <div className="flex items-center gap-3">
-            <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-violet-500/25 to-sky-500/20 border border-violet-400/35 flex items-center justify-center text-violet-300">
+            <div className="w-11 h-11 rounded-2xl bg-accent-soft border border-accent flex items-center justify-center text-accent">
               <UpdateOrbitSvg className="w-6 h-6" />
             </div>
             <div>
@@ -64,7 +64,7 @@ export const UpdateModal: React.FC<Props> = ({ update, onClose, onSkipVersion, o
               </h2>
               <div className="flex items-center gap-2 text-xs text-zinc-400 mt-0.5 font-mono">
                 <span>v{update.currentVersion}</span>
-                <ArrowRightSvg className="w-3.5 h-3.5 text-violet-300" />
+                <ArrowRightSvg className="w-3.5 h-3.5 text-accent" />
                 <span className="text-emerald-300 font-semibold">v{update.latestVersion}</span>
                 {sizeMb && <span className="text-zinc-500">({sizeMb})</span>}
               </div>
@@ -116,7 +116,7 @@ export const UpdateModal: React.FC<Props> = ({ update, onClose, onSkipVersion, o
         {installing && (
           <div className="space-y-2">
             <div className="flex items-center justify-between text-xs">
-              <span className="text-violet-200 flex items-center gap-2">
+              <span className="text-accent flex items-center gap-2">
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
                 {progress?.message ?? "Starting download..."}
               </span>
@@ -124,7 +124,7 @@ export const UpdateModal: React.FC<Props> = ({ update, onClose, onSkipVersion, o
             </div>
             <div className="w-full h-2 rounded-full bg-white/10 overflow-hidden">
               <div
-                className="h-full bg-gradient-to-r from-violet-500 via-indigo-400 to-sky-400 transition-all duration-200"
+                className="h-full bg-accent-gradient transition-all duration-200"
                 style={{ width: `${progress?.percent ?? 4}%` }}
               />
             </div>

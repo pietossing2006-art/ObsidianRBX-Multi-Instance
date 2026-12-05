@@ -18,7 +18,7 @@ use crate::watchdog::WatchdogManager;
 use crate::win32::ProtectionManager;
 use chrono::Utc;
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use tauri::{AppHandle, State};
 use tokio::sync::Mutex;
@@ -180,60 +180,106 @@ pub async fn bulk_add_cookies(
     cookies_text: String,
     group: Option<String>,
 ) -> Result<BulkImportReport, String> {
+    state.vault.lock().await.ensure_unlocked().map_err(err_str)?;
+
     let lines: Vec<String> = cookies_text
         .lines()
         .map(|l| l.trim().to_string())
         .filter(|l| !l.is_empty())
         .collect();
 
-    let mut added = 0usize;
-    let mut failed = 0usize;
-    let mut errors = Vec::new();
     let grp = group
         .filter(|g| !g.trim().is_empty())
         .unwrap_or_else(|| "Default".to_string());
 
-    for (idx, line) in lines.iter().enumerate() {
-        // Support raw cookie OR `user:pass:cookie` combo lines where cookie starts with `_|WARNING:`
-        let token = if let Some(pos) = line.find("_|WARNING:") {
-            &line[pos..]
-        } else {
-            line.trim_start_matches(".ROBLOSECURITY=")
-        };
-        match state.roblox.validate_cookie(token).await {
-            Ok(profile) => {
-                let acc = Account {
-                    id: Uuid::new_v4().to_string(),
-                    user_id: profile.user_id,
-                    username: profile.username,
-                    display_name: Some(profile.display_name),
-                    alias: String::new(),
-                    description: String::new(),
-                    group: grp.clone(),
-                    tags: Vec::new(),
-                    security_token: token.to_string(),
-                    browser_tracker_id: generate_browser_tracker_id(),
-                    valid: true,
-                    robux: profile.robux,
-                    avatar_url: profile.avatar_url,
-                    region: None,
-                    last_use: Some(Utc::now().to_rfc3339()),
-                    created_at: Utc::now().to_rfc3339(),
-                    fields: BTreeMap::new(),
-                    max_fps: None,
-                    window_rect: None,
-                    presence: None,
-                };
-                if state.vault.lock().await.upsert_account(acc).is_ok() {
-                    added += 1;
-                } else {
+    // Bounded concurrent validation (6 parallel) without N separate 1-user avatar calls
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(6));
+    let mut handles = Vec::with_capacity(lines.len());
+    for (idx, line) in lines.into_iter().enumerate() {
+        let client = state.roblox.clone();
+        let sem = Arc::clone(&semaphore);
+        handles.push(tokio::spawn(async move {
+            let _permit = sem.acquire_owned().await.ok()?;
+            // Support raw cookie OR `user:pass:cookie` combo lines where cookie starts with `_|WARNING:`
+            let token = if let Some(pos) = line.find("_|WARNING:") {
+                line[pos..].to_string()
+            } else {
+                line.trim_start_matches(".ROBLOSECURITY=").to_string()
+            };
+            let res = client.validate_cookie_without_avatar(&token).await;
+            Some((idx, token, res))
+        }));
+    }
+
+    let mut validated = Vec::new();
+    let mut failed = 0usize;
+    let mut errors_indexed: Vec<(usize, String)> = Vec::new();
+
+    for h in handles {
+        if let Ok(Some((idx, token, res))) = h.await {
+            match res {
+                Ok(profile) => validated.push((idx, token, profile)),
+                Err(e) => {
                     failed += 1;
+                    errors_indexed.push((idx, format!("Line {}: {e}", idx + 1)));
                 }
             }
-            Err(e) => {
+        }
+    }
+    validated.sort_by_key(|(idx, _, _)| *idx);
+    errors_indexed.sort_by_key(|(idx, _)| *idx);
+    let errors: Vec<String> = errors_indexed.into_iter().map(|(_, m)| m).collect();
+
+    // Batch-fetch all missing headshots in a single Roblox thumbnails request
+    let missing_avatar_uids: Vec<i64> = validated
+        .iter()
+        .filter(|(_, _, p)| p.avatar_url.is_none() && p.user_id > 0)
+        .map(|(_, _, p)| p.user_id)
+        .collect();
+    let avatar_map = state
+        .roblox
+        .get_avatar_headshots(&missing_avatar_uids)
+        .await
+        .unwrap_or_default();
+
+    let mut added = 0usize;
+    if !validated.is_empty() {
+        let now_iso = Utc::now().to_rfc3339();
+        let mut vault = state.vault.lock().await;
+        for (_, token, profile) in validated {
+            let avatar_url = profile
+                .avatar_url
+                .or_else(|| avatar_map.get(&profile.user_id).cloned());
+            let acc = Account {
+                id: Uuid::new_v4().to_string(),
+                user_id: profile.user_id,
+                username: profile.username,
+                display_name: Some(profile.display_name),
+                alias: String::new(),
+                description: String::new(),
+                group: grp.clone(),
+                tags: Vec::new(),
+                security_token: token,
+                browser_tracker_id: generate_browser_tracker_id(),
+                valid: true,
+                robux: profile.robux,
+                avatar_url,
+                region: None,
+                last_use: Some(now_iso.clone()),
+                created_at: now_iso.clone(),
+                fields: BTreeMap::new(),
+                max_fps: None,
+                window_rect: None,
+                presence: None,
+            };
+            if vault.upsert_account_in_memory(acc).is_ok() {
+                added += 1;
+            } else {
                 failed += 1;
-                errors.push(format!("Line {}: {e}", idx + 1));
             }
+        }
+        if added > 0 {
+            vault.save_vault().map_err(err_str)?;
         }
     }
 
@@ -287,8 +333,12 @@ pub async fn reveal_account_cookie(
 
 #[tauri::command]
 pub async fn check_legacy_ram_locked(path: String) -> Result<bool, String> {
-    let bytes = std::fs::read(&path).map_err(err_str)?;
-    Ok(crate::crypto::is_legacy_ram_password_locked(&bytes))
+    tokio::task::spawn_blocking(move || {
+        let bytes = std::fs::read(&path).map_err(err_str)?;
+        Ok(crate::crypto::is_legacy_ram_password_locked(&bytes))
+    })
+    .await
+    .map_err(err_str)?
 }
 
 #[tauri::command]
@@ -367,34 +417,40 @@ pub async fn refresh_accounts_health(
     state: State<'_, Arc<AppState>>,
     account_ids: Option<Vec<String>>,
 ) -> Result<Vec<AccountView>, String> {
-    let accounts = state.vault.lock().await.accounts_cloned().map_err(err_str)?;
-    let targets: Vec<Account> = match account_ids {
-        Some(ids) if !ids.is_empty() => accounts
-            .into_iter()
-            .filter(|a| ids.contains(&a.id))
-            .collect(),
-        _ => accounts,
-    };
+    let targets = state
+        .vault
+        .lock()
+        .await
+        .account_auth_targets(account_ids.as_deref())
+        .map_err(err_str)?;
 
-    // Concurrent profile + Robux check (bounded to 6 parallel requests)
+    // Concurrent profile + Robux check (bounded to 6 parallel requests, skipping 1-by-1 avatar calls)
     let semaphore = Arc::new(tokio::sync::Semaphore::new(6));
-    let mut handles = Vec::new();
-    for acc in targets {
+    let mut handles = Vec::with_capacity(targets.len());
+    for (id, token) in targets {
         let client = state.roblox.clone();
-        let sem = semaphore.clone();
+        let sem = Arc::clone(&semaphore);
         handles.push(tokio::spawn(async move {
             let _permit = sem.acquire_owned().await.ok()?;
-            let res = client.validate_cookie(&acc.security_token).await;
-            Some((acc.id, res))
+            let res = client.validate_cookie_without_avatar(&token).await;
+            Some((id, res))
         }));
     }
 
+    let mut results = Vec::with_capacity(handles.len());
     for h in handles {
-        if let Ok(Some((id, res))) = h.await {
-            let mut vault = state.vault.lock().await;
+        if let Ok(Some(item)) = h.await {
+            results.push(item);
+        }
+    }
+
+    if !results.is_empty() {
+        let mut vault = state.vault.lock().await;
+        let mut dirty = false;
+        for (id, res) in results {
             match res {
                 Ok(prof) => {
-                    let _ = vault.update_account_runtime(
+                    if vault.update_account_runtime_in_memory(
                         &id,
                         Some(true),
                         prof.robux,
@@ -404,10 +460,12 @@ pub async fn refresh_accounts_health(
                         None,
                         None,
                         None,
-                    );
+                    ) {
+                        dirty = true;
+                    }
                 }
                 Err(_) => {
-                    let _ = vault.update_account_runtime(
+                    if vault.update_account_runtime_in_memory(
                         &id,
                         Some(false),
                         None,
@@ -417,9 +475,14 @@ pub async fn refresh_accounts_health(
                         None,
                         None,
                         None,
-                    );
+                    ) {
+                        dirty = true;
+                    }
                 }
             }
+        }
+        if dirty {
+            let _ = vault.save_vault();
         }
     }
 
@@ -430,23 +493,26 @@ pub async fn refresh_accounts_health(
 pub async fn refresh_presence_and_avatars(
     state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<AccountView>, String> {
-    let (accounts, valid_cookie) = {
-        let vault = state.vault.lock().await;
-        let accs = vault.accounts_cloned().map_err(err_str)?;
-        let cookie = vault.get_any_valid_account().map(|a| a.security_token);
-        (accs, cookie)
-    };
+    let (targets, valid_cookie) = state
+        .vault
+        .lock()
+        .await
+        .account_presence_targets()
+        .map_err(err_str)?;
 
-    let user_ids: Vec<i64> = accounts
-        .iter()
-        .map(|a| a.user_id)
-        .filter(|&id| id > 0)
-        .collect();
-    let missing_avatar_ids: Vec<i64> = accounts
-        .iter()
-        .filter(|a| a.user_id > 0 && a.avatar_url.is_none())
-        .map(|a| a.user_id)
-        .collect();
+    let mut user_ids: Vec<i64> = Vec::with_capacity(targets.len());
+    let mut missing_avatar_ids: Vec<i64> = Vec::new();
+    let mut uid_to_account_ids: HashMap<i64, Vec<String>> = HashMap::with_capacity(targets.len());
+
+    for (acc_id, uid, needs_avatar) in targets {
+        if uid > 0 {
+            user_ids.push(uid);
+            if needs_avatar {
+                missing_avatar_ids.push(uid);
+            }
+            uid_to_account_ids.entry(uid).or_default().push(acc_id);
+        }
+    }
 
     let (presences, avatars) = tokio::join!(
         state
@@ -456,39 +522,49 @@ pub async fn refresh_presence_and_avatars(
     );
 
     let mut vault = state.vault.lock().await;
+    let mut dirty = false;
     if let Ok(plist) = presences {
         for p in plist {
-            if let Some(acc) = accounts.iter().find(|a| a.user_id == p.user_id) {
-                let _ = vault.update_account_runtime(
-                    &acc.id,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    Some(p),
-                    None,
-                    None,
-                );
+            if let Some(acc_ids) = uid_to_account_ids.get(&p.user_id) {
+                for acc_id in acc_ids {
+                    vault.update_account_runtime_in_memory(
+                        acc_id,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some(p.clone()),
+                        None,
+                        None,
+                    );
+                }
             }
         }
     }
     if let Ok(amap) = avatars {
         for (uid, url) in amap {
-            if let Some(acc) = accounts.iter().find(|a| a.user_id == uid) {
-                let _ = vault.update_account_runtime(
-                    &acc.id,
-                    None,
-                    None,
-                    Some(url),
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                );
+            if let Some(acc_ids) = uid_to_account_ids.get(&uid) {
+                for acc_id in acc_ids {
+                    if vault.update_account_runtime_in_memory(
+                        acc_id,
+                        None,
+                        None,
+                        Some(url.clone()),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    ) {
+                        dirty = true;
+                    }
+                }
             }
         }
+    }
+    if dirty {
+        let _ = vault.save_vault();
     }
 
     vault.account_views().map_err(err_str)
@@ -572,20 +648,26 @@ pub async fn execute_launch_internal(
         }
     }
 
-    let mut outcomes = Vec::new();
+    let mut outcomes = Vec::with_capacity(accounts.len());
     let mut launched_place_id: Option<i64> = req.place_id;
+    let mut vault_dirty = false;
 
     for (idx, acc) in accounts.iter().enumerate() {
         if idx > 0 && settings.launch_delay_ms > 0 {
             tokio::time::sleep(std::time::Duration::from_millis(settings.launch_delay_ms)).await;
         }
 
-        // Apply FastFlags / per-account FPS override if configured
+        // Apply FastFlags / per-account FPS override if configured (fastflags skips no-op writes)
         if settings.unlock_fps
             || acc.max_fps.is_some()
             || settings.custom_fast_flags.trim().len() > 2
         {
-            let _ = fastflags::apply_fast_flags(&settings, Some(acc));
+            let s_clone = settings.clone();
+            let a_clone = acc.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                fastflags::apply_fast_flags(&s_clone, Some(&a_clone))
+            })
+            .await;
         }
 
         // Close previous Roblox process for this account if configured
@@ -599,7 +681,7 @@ pub async fn execute_launch_internal(
         let (ticket, csrf) = match ticket_res {
             Ok(pair) => pair,
             Err(e) => {
-                let _ = state.vault.lock().await.update_account_runtime(
+                if state.vault.lock().await.update_account_runtime_in_memory(
                     &acc.id,
                     Some(false),
                     None,
@@ -609,7 +691,9 @@ pub async fn execute_launch_internal(
                     None,
                     None,
                     None,
-                );
+                ) {
+                    vault_dirty = true;
+                }
                 outcomes.push(LaunchOutcome {
                     account_id: acc.id.clone(),
                     username: acc.username.clone(),
@@ -686,7 +770,7 @@ pub async fn execute_launch_internal(
 
         match launch_res {
             Ok(()) => {
-                let _ = state.vault.lock().await.update_account_runtime(
+                if state.vault.lock().await.update_account_runtime_in_memory(
                     &acc.id,
                     Some(true),
                     None,
@@ -696,28 +780,59 @@ pub async fn execute_launch_internal(
                     None,
                     None,
                     None,
-                );
+                ) {
+                    vault_dirty = true;
+                }
                 // Restore saved window position asynchronously if configured
                 if settings.remember_window_positions {
                     if let Some(rect) = acc.window_rect.clone() {
                         let tracker = acc.browser_tracker_id.clone();
-                        let acc_clone = acc.clone();
+                        let match_stub = Account {
+                            id: acc.id.clone(),
+                            user_id: acc.user_id,
+                            username: acc.username.clone(),
+                            display_name: None,
+                            alias: String::new(),
+                            description: String::new(),
+                            group: String::new(),
+                            tags: Vec::new(),
+                            security_token: String::new(),
+                            browser_tracker_id: tracker.clone(),
+                            valid: true,
+                            robux: None,
+                            avatar_url: None,
+                            region: None,
+                            last_use: None,
+                            created_at: String::new(),
+                            fields: BTreeMap::new(),
+                            max_fps: None,
+                            window_rect: None,
+                            presence: None,
+                        };
                         tokio::spawn(async move {
-                            for _ in 0..40 {
-                                tokio::time::sleep(std::time::Duration::from_millis(600)).await;
-                                let list = tokio::task::spawn_blocking({
-                                    let a = vec![acc_clone.clone()];
-                                    move || crate::win32::list_roblox_instances(&a)
+                            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                            let stub_slice = Arc::new(vec![match_stub]);
+                            for _ in 0..24 {
+                                let stub_ref = Arc::clone(&stub_slice);
+                                let tracker_ref = tracker.clone();
+                                let rect_ref = rect.clone();
+                                let moved = tokio::task::spawn_blocking(move || {
+                                    let list = crate::win32::list_roblox_instances(&stub_ref);
+                                    if let Some(inst) = list.into_iter().find(|i| {
+                                        i.tracker_id.as_deref() == Some(tracker_ref.as_str())
+                                            && i.hwnd != 0
+                                    }) {
+                                        let _ = crate::win32::move_window(inst.hwnd, &rect_ref);
+                                        return true;
+                                    }
+                                    false
                                 })
                                 .await
-                                .unwrap_or_default();
-                                if let Some(inst) = list
-                                    .into_iter()
-                                    .find(|i| i.tracker_id.as_deref() == Some(tracker.as_str()) && i.hwnd != 0)
-                                {
-                                    let _ = crate::win32::move_window(inst.hwnd, &rect);
+                                .unwrap_or(false);
+                                if moved {
                                     break;
                                 }
+                                tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
                             }
                         });
                     }
@@ -766,12 +881,17 @@ pub async fn execute_launch_internal(
         }
     }
 
+    if vault_dirty {
+        let _ = state.vault.lock().await.save_vault();
+    }
+
     if settings.enable_sound_effects && outcomes.iter().any(|o| o.success) {
         let layout = state.vault.lock().await.layout().clone();
-        system_suite::play_sound_cue(
-            &layout,
-            if is_watchdog_relaunch { "rejoin" } else { "launch" },
-        );
+        let cue = if is_watchdog_relaunch { "rejoin" } else { "launch" };
+        let _ = tokio::task::spawn_blocking(move || {
+            system_suite::play_sound_cue(&layout, cue);
+        })
+        .await;
     }
 
     // Record recent game
@@ -808,12 +928,7 @@ pub async fn search_games(
     state: State<'_, Arc<AppState>>,
     query: String,
 ) -> Result<Vec<GameSearchItem>, String> {
-    let cookie = state
-        .vault
-        .lock()
-        .await
-        .get_any_valid_account()
-        .map(|a| a.security_token);
+    let cookie = state.vault.lock().await.get_any_valid_cookie();
     state
         .roblox
         .search_games(cookie.as_deref(), &query)
@@ -830,12 +945,7 @@ pub async fn fetch_servers(
     exclude_full: bool,
     private_servers: bool,
 ) -> Result<ServerPageResponse, String> {
-    let cookie = state
-        .vault
-        .lock()
-        .await
-        .get_any_valid_account()
-        .map(|a| a.security_token);
+    let cookie = state.vault.lock().await.get_any_valid_cookie();
     state
         .roblox
         .get_servers(
@@ -869,8 +979,7 @@ pub async fn resolve_server_region(
         .vault
         .lock()
         .await
-        .get_any_valid_account()
-        .map(|a| a.security_token)
+        .get_any_valid_cookie()
         .ok_or_else(|| "Add at least one valid account to resolve server regions".to_string())?;
     let (ip, region, ping_ms) = state
         .roblox
@@ -896,12 +1005,7 @@ pub async fn add_favorite(
     place_id: i64,
     private_server: Option<String>,
 ) -> Result<Vec<FavoriteGame>, String> {
-    let cookie = state
-        .vault
-        .lock()
-        .await
-        .get_any_valid_account()
-        .map(|a| a.security_token);
+    let cookie = state.vault.lock().await.get_any_valid_cookie();
     let (name, universe_id, icon_url) = state
         .roblox
         .get_game_details(cookie.as_deref(), place_id)
@@ -1112,12 +1216,7 @@ pub async fn approve_quick_login_cmd(
 pub async fn list_running_instances(
     state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<RunningInstance>, String> {
-    let accounts = state
-        .vault
-        .lock()
-        .await
-        .accounts_cloned()
-        .unwrap_or_default();
+    let accounts = state.vault.lock().await.accounts_for_instance_matching();
     tokio::task::spawn_blocking(move || crate::win32::list_roblox_instances(&accounts))
         .await
         .map_err(err_str)
@@ -1141,14 +1240,19 @@ pub async fn kill_instance_process(pid: u32) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn kill_all_instances(state: State<'_, Arc<AppState>>) -> Result<usize, String> {
-    let instances = list_running_instances(state).await?;
-    let mut killed = 0usize;
-    for inst in instances {
-        if crate::win32::kill_process(inst.pid).is_ok() {
-            killed += 1;
+    let accounts = state.vault.lock().await.accounts_for_instance_matching();
+    tokio::task::spawn_blocking(move || {
+        let instances = crate::win32::list_roblox_instances(&accounts);
+        let mut killed = 0usize;
+        for inst in instances {
+            if crate::win32::kill_process(inst.pid).is_ok() {
+                killed += 1;
+            }
         }
-    }
-    Ok(killed)
+        killed
+    })
+    .await
+    .map_err(err_str)
 }
 
 #[tauri::command]
@@ -1157,12 +1261,7 @@ pub async fn tile_instances(
     columns: Option<u32>,
     padding: Option<i32>,
 ) -> Result<usize, String> {
-    let accounts = state
-        .vault
-        .lock()
-        .await
-        .accounts_cloned()
-        .unwrap_or_default();
+    let accounts = state.vault.lock().await.accounts_for_instance_matching();
     let pad = padding.unwrap_or(6);
     tokio::task::spawn_blocking(move || crate::win32::tile_roblox_windows(&accounts, columns, pad))
         .await
@@ -1172,21 +1271,38 @@ pub async fn tile_instances(
 
 #[tauri::command]
 pub async fn save_instance_positions(state: State<'_, Arc<AppState>>) -> Result<usize, String> {
-    let accounts = state.vault.lock().await.accounts_cloned().map_err(err_str)?;
-    let instances = tokio::task::spawn_blocking(move || crate::win32::list_roblox_instances(&accounts))
-        .await
-        .map_err(err_str)?;
+    let accounts = {
+        let vault = state.vault.lock().await;
+        vault.ensure_unlocked().map_err(err_str)?;
+        vault.accounts_for_instance_matching()
+    };
+    let instances =
+        tokio::task::spawn_blocking(move || crate::win32::list_roblox_instances(&accounts))
+            .await
+            .map_err(err_str)?;
     let mut saved = 0usize;
+    let mut dirty = false;
     let mut vault = state.vault.lock().await;
     for inst in instances {
         if let (Some(acc_id), Some(rect)) = (inst.account_id, inst.rect) {
-            if vault
-                .update_account_runtime(&acc_id, None, None, None, None, None, None, None, Some(rect))
-                .is_ok()
-            {
-                saved += 1;
+            if vault.update_account_runtime_in_memory(
+                &acc_id,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(rect),
+            ) {
+                dirty = true;
             }
+            saved += 1;
         }
+    }
+    if dirty {
+        vault.save_vault().map_err(err_str)?;
     }
     Ok(saved)
 }
@@ -1205,7 +1321,9 @@ pub async fn get_fast_flags_state(
     state: State<'_, Arc<AppState>>,
 ) -> Result<FastFlagsState, String> {
     let settings = state.vault.lock().await.settings();
-    Ok(fastflags::inspect_fast_flags(&settings))
+    tokio::task::spawn_blocking(move || fastflags::inspect_fast_flags(&settings))
+        .await
+        .map_err(err_str)
 }
 
 #[tauri::command]
@@ -1232,17 +1350,25 @@ pub async fn save_and_apply_fast_flags(
         vault.save_settings(s).map_err(err_str)?
     };
 
-    if apply_now {
-        fastflags::apply_fast_flags(&settings, None).map_err(err_str)?;
-    }
-    Ok(fastflags::inspect_fast_flags(&settings))
+    tokio::task::spawn_blocking(move || {
+        if apply_now {
+            fastflags::apply_fast_flags(&settings, None).map_err(err_str)?;
+        }
+        Ok(fastflags::inspect_fast_flags(&settings))
+    })
+    .await
+    .map_err(err_str)?
 }
 
 #[tauri::command]
 pub async fn reset_fast_flags(state: State<'_, Arc<AppState>>) -> Result<FastFlagsState, String> {
-    fastflags::reset_fast_flags_file().map_err(err_str)?;
     let settings = state.vault.lock().await.settings();
-    Ok(fastflags::inspect_fast_flags(&settings))
+    tokio::task::spawn_blocking(move || {
+        fastflags::reset_fast_flags_file().map_err(err_str)?;
+        Ok(fastflags::inspect_fast_flags(&settings))
+    })
+    .await
+    .map_err(err_str)?
 }
 
 // ---------- Settings & Hardened Local REST API ----------
@@ -1288,7 +1414,7 @@ pub async fn update_settings(
 pub async fn get_local_api_status(
     state: State<'_, Arc<AppState>>,
 ) -> Result<LocalApiStatus, String> {
-    let cfg = state.vault.lock().await.settings().local_api;
+    let cfg = state.vault.lock().await.settings_ref().local_api.clone();
     Ok(state.local_api.lock().await.status(cfg))
 }
 
@@ -1343,8 +1469,13 @@ pub async fn configure_local_api(
 pub async fn check_for_updates(
     state: State<'_, Arc<AppState>>,
 ) -> Result<UpdateCheckResult, String> {
-    let settings = state.vault.lock().await.settings();
-    let include_pre = settings.update_channel.eq_ignore_ascii_case("prerelease");
+    let include_pre = state
+        .vault
+        .lock()
+        .await
+        .settings_ref()
+        .update_channel
+        .eq_ignore_ascii_case("prerelease");
     updater::check_github_updates(include_pre)
         .await
         .map_err(err_str)
@@ -1426,7 +1557,7 @@ pub async fn launch_squad(
         let mut s = state.vault.lock().await.settings();
         s.unlock_fps = true;
         s.max_fps = fps;
-        let _ = fastflags::apply_fast_flags(&s, None);
+        let _ = tokio::task::spawn_blocking(move || fastflags::apply_fast_flags(&s, None)).await;
     }
 
     let req = LaunchRequest {
@@ -1452,35 +1583,28 @@ pub async fn launch_squad(
 
     // Optional automatic window tiling once the squad's windows open
     if squad.auto_tile {
-        let tile_state = Arc::clone(&state);
         let expected_count = outcomes.iter().filter(|o| o.success).count();
         let cols = squad.tile_columns;
         if expected_count > 0 {
+            let accounts = Arc::new(state.vault.lock().await.accounts_for_instance_matching());
             tokio::spawn(async move {
                 for _ in 0..25 {
                     tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
-                    let accounts = tile_state
-                        .vault
-                        .lock()
-                        .await
-                        .accounts_cloned()
-                        .unwrap_or_default();
-                    let ready = tokio::task::spawn_blocking({
-                        let a = accounts.clone();
-                        move || {
-                            crate::win32::list_roblox_instances(&a)
-                                .into_iter()
-                                .filter(|i| i.hwnd != 0)
-                                .count()
+                    let accs_ref = Arc::clone(&accounts);
+                    let tiled = tokio::task::spawn_blocking(move || {
+                        let ready = crate::win32::list_roblox_instances(&accs_ref)
+                            .into_iter()
+                            .filter(|i| i.hwnd != 0)
+                            .count();
+                        if ready >= expected_count {
+                            let _ = crate::win32::tile_roblox_windows(&accs_ref, cols, 6);
+                            return true;
                         }
+                        false
                     })
                     .await
-                    .unwrap_or(0);
-                    if ready >= expected_count {
-                        let _ = tokio::task::spawn_blocking(move || {
-                            crate::win32::tile_roblox_windows(&accounts, cols, 6)
-                        })
-                        .await;
+                    .unwrap_or(false);
+                    if tiled {
                         break;
                     }
                 }
@@ -1497,9 +1621,13 @@ pub async fn launch_squad(
 pub async fn get_watchdog_status(
     state: State<'_, Arc<AppState>>,
 ) -> Result<WatchdogStatusSnapshot, String> {
-    let cfg = state.vault.lock().await.settings().watchdog;
+    let (enabled, max_retries) = {
+        let vault = state.vault.lock().await;
+        let wd_cfg = &vault.settings_ref().watchdog;
+        (wd_cfg.enabled, wd_cfg.max_retries)
+    };
     let wd = state.watchdog.lock().await;
-    Ok(wd.snapshot(cfg.enabled, cfg.max_retries))
+    Ok(wd.snapshot(enabled, max_retries))
 }
 
 #[tauri::command]
@@ -1508,10 +1636,14 @@ pub async fn set_watchdog_session_paused(
     account_id: String,
     paused: bool,
 ) -> Result<WatchdogStatusSnapshot, String> {
-    let cfg = state.vault.lock().await.settings().watchdog;
+    let (enabled, max_retries) = {
+        let vault = state.vault.lock().await;
+        let wd_cfg = &vault.settings_ref().watchdog;
+        (wd_cfg.enabled, wd_cfg.max_retries)
+    };
     let mut wd = state.watchdog.lock().await;
     wd.set_paused(&account_id, paused);
-    Ok(wd.snapshot(cfg.enabled, cfg.max_retries))
+    Ok(wd.snapshot(enabled, max_retries))
 }
 
 #[tauri::command]
@@ -1519,20 +1651,28 @@ pub async fn unwatch_session(
     state: State<'_, Arc<AppState>>,
     account_id: String,
 ) -> Result<WatchdogStatusSnapshot, String> {
-    let cfg = state.vault.lock().await.settings().watchdog;
+    let (enabled, max_retries) = {
+        let vault = state.vault.lock().await;
+        let wd_cfg = &vault.settings_ref().watchdog;
+        (wd_cfg.enabled, wd_cfg.max_retries)
+    };
     let mut wd = state.watchdog.lock().await;
     wd.unwatch(&account_id);
-    Ok(wd.snapshot(cfg.enabled, cfg.max_retries))
+    Ok(wd.snapshot(enabled, max_retries))
 }
 
 #[tauri::command]
 pub async fn clear_watchdog_sessions(
     state: State<'_, Arc<AppState>>,
 ) -> Result<WatchdogStatusSnapshot, String> {
-    let cfg = state.vault.lock().await.settings().watchdog;
+    let (enabled, max_retries) = {
+        let vault = state.vault.lock().await;
+        let wd_cfg = &vault.settings_ref().watchdog;
+        (wd_cfg.enabled, wd_cfg.max_retries)
+    };
     let mut wd = state.watchdog.lock().await;
     wd.clear_all();
-    Ok(wd.snapshot(cfg.enabled, cfg.max_retries))
+    Ok(wd.snapshot(enabled, max_retries))
 }
 
 #[tauri::command]
@@ -1570,7 +1710,9 @@ pub async fn get_system_telemetry(
 #[tauri::command]
 pub async fn list_themes(state: State<'_, Arc<AppState>>) -> Result<Vec<ThemeDescriptor>, String> {
     let layout = state.vault.lock().await.layout().clone();
-    Ok(system_suite::list_themes(&layout))
+    tokio::task::spawn_blocking(move || system_suite::list_themes(&layout))
+        .await
+        .map_err(err_str)
 }
 
 #[tauri::command]
@@ -1580,7 +1722,11 @@ pub async fn read_system_log(
     max_lines: Option<usize>,
 ) -> Result<LogFileContent, String> {
     let layout = state.vault.lock().await.layout().clone();
-    system_suite::read_log_file(&layout, &name, max_lines.unwrap_or(150)).map_err(err_str)
+    let max = max_lines.unwrap_or(150);
+    tokio::task::spawn_blocking(move || system_suite::read_log_file(&layout, &name, max))
+        .await
+        .map_err(err_str)?
+        .map_err(err_str)
 }
 
 #[tauri::command]
@@ -1613,7 +1759,12 @@ pub async fn open_program_folder(
     subfolder: Option<String>,
 ) -> Result<String, String> {
     let layout = state.vault.lock().await.layout().clone();
-    system_suite::open_program_folder(&layout, subfolder.as_deref()).map_err(err_str)
+    tokio::task::spawn_blocking(move || {
+        system_suite::open_program_folder(&layout, subfolder.as_deref())
+    })
+    .await
+    .map_err(err_str)?
+    .map_err(err_str)
 }
 
 #[tauri::command]
@@ -1623,10 +1774,16 @@ pub async fn play_ui_sound(
 ) -> Result<(), String> {
     let (layout, enabled) = {
         let vault = state.vault.lock().await;
-        (vault.layout().clone(), vault.settings().enable_sound_effects)
+        (
+            vault.layout().clone(),
+            vault.settings_ref().enable_sound_effects,
+        )
     };
     if enabled {
-        system_suite::play_sound_cue(&layout, &cue);
+        let _ = tokio::task::spawn_blocking(move || {
+            system_suite::play_sound_cue(&layout, &cue);
+        })
+        .await;
     }
     Ok(())
 }

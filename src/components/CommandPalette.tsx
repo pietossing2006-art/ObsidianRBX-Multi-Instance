@@ -78,7 +78,7 @@ export const CommandPalette: React.FC<Props> = ({
         group: "Navigation",
         label: "Go to Command Dashboard",
         detail: "Overview, quick launch & squads",
-        icon: <LayoutDashboard className="w-4 h-4 text-violet-300" />,
+        icon: <LayoutDashboard className="w-4 h-4 text-accent" />,
         run: () => onNavigate("dashboard"),
       },
       {
@@ -86,7 +86,7 @@ export const CommandPalette: React.FC<Props> = ({
         group: "Navigation",
         label: "Go to Accounts Vault",
         detail: `${accounts.length} encrypted account(s)`,
-        icon: <Users className="w-4 h-4 text-violet-300" />,
+        icon: <Users className="w-4 h-4 text-accent" />,
         run: () => onNavigate("accounts"),
       },
       {
@@ -94,7 +94,7 @@ export const CommandPalette: React.FC<Props> = ({
         group: "Navigation",
         label: "Go to Launch Squads",
         detail: `${squads.length} saved preset(s)`,
-        icon: <Layers className="w-4 h-4 text-violet-300" />,
+        icon: <Layers className="w-4 h-4 text-accent" />,
         run: () => onNavigate("squads"),
       },
       {
@@ -216,7 +216,7 @@ export const CommandPalette: React.FC<Props> = ({
         group: "Accounts",
         label: `Inspect Account: ${display}`,
         detail: `@${acc.username} • Group: ${acc.group || "Default"}`,
-        icon: <Users className="w-4 h-4 text-violet-300" />,
+        icon: <Users className="w-4 h-4 text-accent" />,
         run: () => {
           onNavigate("accounts");
           onInspectAccount(acc);
@@ -328,7 +328,7 @@ export const CommandPalette: React.FC<Props> = ({
                   onClose();
                 }}
                 className={`w-full px-4 py-2.5 flex items-center gap-3 text-left transition ${
-                  idx === activeIdx ? "bg-white/[0.08] text-white" : "text-zinc-300"
+                  idx === activeIdx ? "bg-accent-soft text-white" : "text-zinc-300"
                 }`}
               >
                 <div className="w-8 h-8 rounded-lg bg-white/[0.04] border border-white/[0.07] flex items-center justify-center shrink-0">
